@@ -1,13 +1,13 @@
 """Runs rex/rexpass.lua in a real Lua 5.1 against a mock of the documented Rex API.
 
 Mocked: rex.action / rex.ui.pick / rex.json / rex.log (record + scripted answers).
-Real:   rex.exec runs real subprocesses: the real rexpass.py, talking to a real
+Real:   rex.exec runs real subprocesses: the real rexpass CLI, talking to a real
         agent over a real socket. `rex` itself is a stub that logs argv + stdin.
 """
 import json
 import os
-import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -19,9 +19,7 @@ try:
 except ImportError:  # pragma: no cover
     lua51 = None
 
-import rexpass
-
-HERE = Path(__file__).resolve().parent
+from rexpass import cli as rexpass
 FAST = {"name": "scrypt", "n": 2**10, "r": 8, "p": 1}
 
 FAKE_REX = """#!/usr/bin/env python3
@@ -45,8 +43,10 @@ class LuaTests(unittest.TestCase):
         bindir.mkdir()
         (bindir / "rex").write_text(FAKE_REX)
         (bindir / "rex").chmod(0o755)
-        script = HERE / "rexpass.py"
-        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+        # REXPASS_BIN must be one executable path: a tiny wrapper around `python -m rexpass`.
+        script = bindir / "rexpass"
+        script.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m rexpass "$@"\n')
+        script.chmod(0o755)
         env = {
             "REXPASS_SOCK": str(self.sock),
             "REXPASS_VAULT": str(self.vault_path),
@@ -120,7 +120,7 @@ class LuaTests(unittest.TestCase):
             rex.json.decode = py_decode
             rex.log = py_log
         """)
-        self.lua.execute((HERE / "rex" / "rexpass.lua").read_text())
+        self.lua.execute(rexpass.lua_file().read_text())
 
     def run_action(self, name, **ctx):
         ctx = {"block_id": "block:7", "session_id": "sess1", **ctx}
@@ -226,7 +226,7 @@ class LuaTests(unittest.TestCase):
 
     def test_rexpass_binary_missing_is_reported_not_crashed(self):
         with mock.patch.dict(os.environ, {"REXPASS_BIN": "/nonexistent/rexpass"}):
-            self.lua.execute((HERE / "rex" / "rexpass.lua").read_text())  # re-read BIN
+            self.lua.execute(rexpass.lua_file().read_text())  # re-read BIN
             # rex.exec of a missing binary: our mock raises, so emulate real rex.exec's `nil, err`.
             self.lua.execute('rex.exec = function() return nil, "no such file" end')
             self.run_action("rexpass_type")

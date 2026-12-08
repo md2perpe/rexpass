@@ -1,19 +1,33 @@
 # rexpass
 
 Krypterad lösenordshanterare för terminalen, gjord för [Rex](https://www.superlogical.com/rex).
-En enda Python-fil. Beroende: `pip install cryptography`.
+Python 3.11+. Installeras som kommandot `rexpass`.
+
+## Installation
 
 ```bash
-./rexpass.py init                       # skapa valv (~/.local/share/rexpass/vault.json)
-./rexpass.py add github -u me -g        # lägg till, generera lösenord
-./rexpass.py add bank --url https://... # lägg till, skriv in lösenordet
-./rexpass.py ls [sökord]
-./rexpass.py get github                 # kopiera till urklipp (rensas efter 20 s)
-./rexpass.py get github --show          # skriv ut
-./rexpass.py get github --field username
-./rexpass.py gen -l 32
-./rexpass.py rm github
-./rexpass.py passwd                     # byt huvudlösenord
+pipx install git+ssh://git@github.com/md2perpe/rexpass.git   # rekommenderas: isolerad miljö
+# eller, från en utcheckad kopia:
+pip install .
+```
+
+Paketet ligger inte på PyPI. `cryptography` installeras automatiskt. Kontrollera med `rexpass --version`.
+Rex-servern måste hitta kommandot i sin `PATH` (pip/pipx lägger det ofta i `~/.local/bin`). Annars
+sätter du `REXPASS_BIN` till den fullständiga sökvägen i Rex-serverns miljö.
+
+## Användning
+
+```bash
+rexpass init                       # skapa valv (~/.local/share/rexpass/vault.json)
+rexpass add github -u me -g        # lägg till, generera lösenord
+rexpass add bank --url https://... # lägg till, skriv in lösenordet
+rexpass ls [sökord]
+rexpass get github                 # kopiera till urklipp (rensas efter 20 s)
+rexpass get github --show          # skriv ut
+rexpass get github --field username
+rexpass gen -l 32
+rexpass rm github
+rexpass passwd                     # byt huvudlösenord
 ```
 
 Namn matchas även som delsträng (`get hub` hittar `github` om det är unikt).
@@ -51,8 +65,11 @@ det använder agenten eller avslutar med kod 3 (används av Lua-genvägen).
 ## Genväg i Rex (palett)
 
 ```bash
-mkdir -p ~/.config/rex && cp rex/rexpass.lua ~/.config/rex/
+rexpass lua --install     # kopierar rexpass.lua till Rex konfigurationsmapp (~/.config/rex)
+rexpass lua               # skriver bara ut var filen ligger i det installerade paketet
 ```
+
+Är Rex konfigurationsmapp en annan (`REX_CONFIG`) anger du den med `--to MAPP`.
 
 I `~/.config/rex/init.lua`:
 
@@ -68,7 +85,7 @@ Listan visar bara namn, användarnamn och URL. Lösenordet skrivs av `rexpass ty
 aldrig genom Lua. Är valvet låst visar listan "Vault is locked: unlock…" som öppnar en pane för huvudlösenordet.
 
 Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 mot en mock av Rex-API:t
-(`test_lua.py`, kräver `pip install lupa`), men **inte provad i en riktig Rex**.
+(`tests/test_lua.py`, kräver `lupa`), men **inte provad i en riktig Rex**.
 
 ## Säkerhet
 
@@ -82,5 +99,7 @@ Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 m
 ## Tester
 
 ```bash
-python3 -m unittest -v
+python3 -m venv .venv && . .venv/bin/activate
+pip install -e ".[test]"          # "test" lägger till lupa för Lua-testerna
+python -m unittest discover -s tests -v
 ```

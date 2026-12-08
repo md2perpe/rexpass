@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 import tempfile
 
-import rexpass
+from rexpass import cli as rexpass
 
 FAST = {"name": "scrypt", "n": 2**10, "r": 8, "p": 1}
 
@@ -337,6 +337,41 @@ class AgentTests(Base):
         self.assertFalse(t.is_alive())
 
 
+class PackagingTests(Base):
+    def test_version_flag(self):
+        with mock.patch("sys.stdout", new=io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
+            rexpass.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)
+        import rexpass as pkg
+        self.assertEqual(out.getvalue().strip(), f"rexpass {pkg.__version__}")
+
+    def test_lua_file_is_shipped_and_prints_path(self):
+        f = rexpass.lua_file()
+        self.assertTrue(f.is_file())
+        self.assertIn("rex.action", f.read_text())
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertEqual(rexpass.main(["lua"]), 0)
+        self.assertEqual(out.getvalue().strip(), str(f))
+
+    def test_lua_install_to_folder(self):
+        dest = Path(self.tmp.name) / "cfg" / "rex"
+        with mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertEqual(rexpass.main(["lua", "--install", "--to", str(dest)]), 0)
+        self.assertEqual((dest / "rexpass.lua").read_text(), rexpass.lua_file().read_text())
+        self.assertIn('require("rexpass")', out.getvalue())
+
+    def test_rex_config_dir_precedence(self):
+        home = Path(self.tmp.name) / "home"
+        with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False):
+            os.environ.pop("REX_CONFIG", None)
+            os.environ.pop("XDG_CONFIG_HOME", None)
+            self.assertEqual(rexpass.rex_config_dir(), home / ".config" / "rex")
+            os.environ["XDG_CONFIG_HOME"] = str(home / "xdg")
+            self.assertEqual(rexpass.rex_config_dir(), home / "xdg" / "rex")
+            os.environ["REX_CONFIG"] = str(home / "custom" / "init.lua")
+            self.assertEqual(rexpass.rex_config_dir(), home / "custom")
+
+
 class DaemonTests(Base):
     """Real `unlock` as a detached process (real fork), driven through a pty for the password."""
 
@@ -345,9 +380,8 @@ class DaemonTests(Base):
         rexpass.Vault.create(self.path, "m").put("site", username="bob", password="pw!")
         env = {**os.environ, "REXPASS_VAULT": str(self.path), "REXPASS_SOCK": str(self.sock)}
         # Real scrypt cost is irrelevant here: the vault was sealed with FAST params.
-        script = os.path.join(os.path.dirname(os.path.abspath(rexpass.__file__)), "rexpass.py")
         m, s = pty.openpty()
-        p = subprocess.Popen([sys.executable, script, "unlock", "-t", "1"], stdin=s, stdout=s, stderr=s,
+        p = subprocess.Popen([sys.executable, "-m", "rexpass", "unlock", "-t", "1"], stdin=s, stdout=s, stderr=s,
                              env=env, start_new_session=True)
         os.close(s)
         buf = b""

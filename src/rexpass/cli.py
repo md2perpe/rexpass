@@ -1,11 +1,10 @@
-#!/usr/bin/env python3
 """rexpass - a small encrypted password manager for the terminal (made for Rex).
 
 Vault:  one file, AES-256-GCM, key derived from the master password with scrypt.
 Rex:    `rexpass type NAME -b TARGET` types a password into another Rex pane via
         `rex send` (the secret goes over stdin, never on a command line).
 
-Requires: Python 3.9+, the `cryptography` package.
+Requires: Python 3.11+, the `cryptography` package.
 """
 from __future__ import annotations
 
@@ -13,6 +12,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import importlib.resources
 import json
 import os
 import secrets
@@ -31,6 +31,8 @@ from pathlib import Path
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from . import __version__
 
 MAGIC = "rexpass"
 VERSION = 1
@@ -611,6 +613,37 @@ def cmd_passwd(args):
     print("Master password changed.")
 
 
+def lua_file() -> Path:
+    """The Rex Lua integration shipped inside this package."""
+    return Path(str(importlib.resources.files("rexpass") / "data" / "rexpass.lua"))
+
+
+def rex_config_dir() -> Path:
+    """Where Rex reads init.lua: $REX_CONFIG's folder, else the platform default."""
+    env = os.environ.get("REX_CONFIG")
+    if env:
+        return Path(env).expanduser().parent
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA", "~")).expanduser() / "rex"
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return (Path(base).expanduser() if base else Path.home() / ".config") / "rex"
+
+
+def cmd_lua(args):
+    src = lua_file()
+    if not args.install:
+        print(src)
+        return
+    dest_dir = args.to or rex_config_dir()
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest = dest_dir / "rexpass.lua"
+    shutil.copyfile(src, dest)
+    print(f"Installed {dest}")
+    print("Now add to your Rex init.lua, then run `rex config check` and `rex config reload`:")
+    print('    require("rexpass")')
+    print('    rex.bind("cmd+shift+p", "rexpass_type")   -- pick your own keys')
+
+
 def cmd_unlock(args):
     if agent_alive():
         print("Already unlocked.")
@@ -666,6 +699,7 @@ def cmd_status(args):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rexpass", description="Encrypted password manager for Rex.")
     p.add_argument("--vault", type=Path, default=default_vault_path(), help="vault file (env: REXPASS_VAULT)")
+    p.add_argument("--version", action="version", version=f"rexpass {__version__}")
     p.add_argument("--agent-only", action="store_true",
                    help="never prompt: use the unlocked agent or fail with exit code 3 (for scripts)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -725,6 +759,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("lock", help="stop the agent").set_defaults(fn=cmd_lock)
     sub.add_parser("status", help="is the agent unlocked?").set_defaults(fn=cmd_status)
 
+    x = sub.add_parser("lua", help="locate or install the Rex command-palette integration (rexpass.lua)")
+    x.add_argument("--install", action="store_true", help="copy it into the Rex config folder")
+    x.add_argument("--to", type=Path, help="install into this folder instead of the Rex config folder")
+    x.set_defaults(fn=cmd_lua)
+
     sub.add_parser("passwd", help="change the master password").set_defaults(fn=cmd_passwd)
     return p
 
@@ -744,6 +783,3 @@ def main(argv=None) -> int:
         return 130
     return 0
 
-
-if __name__ == "__main__":
-    sys.exit(main())
