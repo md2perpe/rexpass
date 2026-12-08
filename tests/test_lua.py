@@ -113,6 +113,11 @@ class LuaTests(unittest.TestCase):
               assert(type(d.name) == "string" and d.name:match("^[a-z0-9_]+$"), "bad action name")
               assert(type(d.title) == "string", "title required")
               assert(type(d.run) == "function", "run required")
+              -- Real Rex rejects non-string text fields (field 'keywords' must be a string).
+              for _, f in ipairs({ "description", "category", "keywords" }) do
+                assert(d[f] == nil or type(d[f]) == "string",
+                       "rex.action: field '" .. f .. "' must be a string, got " .. type(d[f]))
+              end
               rex.actions[d.name] = d
             end
             rex.exec = py_exec

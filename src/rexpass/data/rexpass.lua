@@ -106,7 +106,7 @@ local function define(name, title, description, flags)
     title = title,
     category = "rexpass",
     description = description,
-    keywords = { "password", "secret", "login", "credentials" },
+    keywords = "password secret login credentials",
     run = function(ctx, args)
       local entry = choose(ctx, title)
       if entry then type_entry(ctx, entry, flags) end
