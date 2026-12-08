@@ -12,8 +12,19 @@ pip install .
 ```
 
 Paketet ligger inte på PyPI. `cryptography` installeras automatiskt. Kontrollera med `rexpass --version`.
-Rex-servern måste hitta kommandot i sin `PATH` (pip/pipx lägger det ofta i `~/.local/bin`). Annars
-sätter du `REXPASS_BIN` till den fullständiga sökvägen i Rex-serverns miljö.
+Rex-servern har ofta bara en minimal `PATH` (på macOS `/usr/bin:/bin:/usr/sbin:/sbin`), så `rexpass.lua`
+letar själv efter `rexpass` och `rex`: först inställningarna nedan, sedan `~/.local/bin`, `~/bin`,
+`/opt/homebrew/bin` och `/usr/local/bin`, sedan ditt inloggningsskal (`$SHELL -lic 'command -v …'`).
+Vill du ange sökvägarna uttryckligen, i `init.lua`:
+
+```lua
+local rp = require("rexpass")
+rp.bin = "/Users/du/.local/bin/rexpass"
+rp.rex = "/usr/local/bin/rex"      -- sökvägen som `command -v rex` ger i ditt skal
+```
+
+(eller miljövariablerna `REXPASS_BIN` och `REXPASS_REX` i Rex-serverns miljö). Mapparna läggs också först i
+`PATH` för `rexpass`-processen, så att `rexpass type` hittar `rex send`.
 
 ## Användning
 

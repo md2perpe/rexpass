@@ -8,7 +8,18 @@
 --       rex.bind("cmd+shift+l", "rexpass_login")
 --   then:  rex config check && rex config reload
 --
--- Needs `rexpass` on PATH for the Rex server (or set REXPASS_BIN to its full path).
+-- Finding the programs: a Rex server started from the desktop has a minimal PATH
+-- (/usr/bin:/bin:/usr/sbin:/sbin), so `rexpass` and `rex` are looked up in this order:
+--   1. require("rexpass").bin / .rex, or the REXPASS_BIN / REXPASS_REX environment variables
+--   2. ~/.local/bin, ~/bin, /opt/homebrew/bin, /usr/local/bin
+--   3. your login shell (`$SHELL -lic 'command -v NAME'`)
+--   4. the bare name, resolved through PATH
+-- To pin them explicitly, in init.lua (before the actions are used):
+--       local rp = require("rexpass")
+--       rp.bin = "/Users/me/.local/bin/rexpass"
+--       rp.rex = "/usr/local/bin/rex"
+-- The directories of both are also put first on PATH for the `rexpass` child process, so
+-- that `rexpass type` finds `rex send`.
 -- Unlock the vault once with `rexpass unlock`, or just run the "rexpass: unlock" action.
 --
 -- Secrets never pass through Lua: the picker only sees entry names, usernames and
@@ -18,7 +29,70 @@
 -- It runs in Lua 5.1 against a mock of that API (see test_lua.py), but has not been
 -- tried in a real Rex. Check it with `rex config check` before relying on it.
 
-local BIN = os.getenv("REXPASS_BIN") or "rexpass"
+local M = {}
+M.bin = os.getenv("REXPASS_BIN")
+M.rex = os.getenv("REXPASS_REX")
+
+local function file_exists(path)
+  if not (io and io.open) then return false end
+  local f = io.open(path, "r")
+  if f then f:close() return true end
+  return false
+end
+
+local cache = {}
+
+-- Full path of `name`: configured value, well-known folders, login shell, else the bare name.
+local function find(name, configured)
+  if configured and configured ~= "" then return configured end
+  if cache[name] then return cache[name] end
+
+  local dirs = {}
+  local home = os.getenv("HOME")
+  if home and home ~= "" then
+    dirs[#dirs + 1] = home .. "/.local/bin"
+    dirs[#dirs + 1] = home .. "/bin"
+  end
+  for _, d in ipairs({ "/opt/homebrew/bin", "/usr/local/bin" }) do dirs[#dirs + 1] = d end
+  for _, d in ipairs(dirs) do
+    if file_exists(d .. "/" .. name) then
+      cache[name] = d .. "/" .. name
+      return cache[name]
+    end
+  end
+
+  -- Last resort: ask the login shell (it reads .zprofile/.zshrc, where PATH is usually set).
+  local sh = os.getenv("SHELL")
+  if not sh or sh == "" then sh = "/bin/zsh" end
+  local r = rex.exec({ sh, "-lic", "command -v " .. name }, { timeout = 5 })
+  if r and r.ok then
+    for line in (r.stdout or ""):gmatch("[^\r\n]+") do
+      if line:sub(1, 1) == "/" then
+        cache[name] = line
+        return line
+      end
+    end
+  end
+  cache[name] = name
+  return name
+end
+
+local function bin() return find("rexpass", M.bin) end
+local function rexbin() return find("rex", M.rex) end
+
+-- Environment for the `rexpass` child: PATH with the folders of rexpass and rex in front.
+local function child_env()
+  local dirs, seen = {}, {}
+  local function add(d)
+    if d and d ~= "" and not seen[d] then
+      seen[d] = true
+      dirs[#dirs + 1] = d
+    end
+  end
+  for _, p in ipairs({ bin(), rexbin() }) do add(p:match("^(.*)/[^/]+$")) end
+  add(os.getenv("PATH"))
+  return { PATH = table.concat(dirs, ":") }
+end
 
 -- Pseudo-entries shown in the picker when there is something to tell the user.
 local UNLOCK = "__rexpass_unlock"
@@ -26,23 +100,23 @@ local NOTHING = "__rexpass_nothing"
 
 -- Run `rexpass --agent-only <args...>`; --agent-only guarantees it never waits on a prompt.
 local function rexpass(args, stdin)
-  local argv = { BIN, "--agent-only" }
+  local argv = { bin(), "--agent-only" }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
-  return rex.exec(argv, { timeout = 10, stdin = stdin })
+  return rex.exec(argv, { timeout = 10, stdin = stdin, env = child_env() })
 end
 
 -- Open an unlock pane next to the current one. The pane runs `rexpass unlock`, where the
 -- master password is typed with a normal masked prompt, and closes when it finishes.
 local function open_unlock_pane(ctx)
-  local argv = { "rex", "split" }
+  local argv = { rexbin(), "split" }
   if ctx.session_id then
     argv[#argv + 1] = "-s"
     argv[#argv + 1] = ctx.session_id
   end
-  for _, a in ipairs({ "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", BIN, "unlock" }) do
+  for _, a in ipairs({ "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock" }) do
     argv[#argv + 1] = a
   end
-  local r, err = rex.exec(argv, { timeout = 10 })
+  local r, err = rex.exec(argv, { timeout = 10, env = child_env() })
   if not r or not r.ok then
     rex.log("error", "rexpass: could not open unlock pane: " .. tostring(err or (r and r.stderr)))
   end
@@ -56,7 +130,7 @@ local function choose(ctx, title)
   local items
 
   if not r then
-    items = { { id = NOTHING, title = "Cannot run rexpass", subtitle = tostring(err), icon = "gear" } }
+    items = { { id = NOTHING, title = "Cannot run rexpass", subtitle = tostring(err) .. " (tried: " .. bin() .. ")", icon = "gear" } }
   elseif r.code == 3 then
     items = { { id = UNLOCK, title = "Vault is locked: unlock…", subtitle = "Opens a pane for the master password", icon = "gear" } }
   elseif not r.ok then
@@ -141,3 +215,5 @@ rex.action({
     end
   end,
 })
+
+return M

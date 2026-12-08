@@ -22,6 +22,8 @@ except ImportError:  # pragma: no cover
 from rexpass import cli as rexpass
 FAST = {"name": "scrypt", "n": 2**10, "r": 8, "p": 1}
 
+WRAPPER = '#!/bin/sh\nexec "{py}" -m rexpass "$@"\n'
+
 FAKE_REX = """#!/usr/bin/env python3
 import json, os, sys
 stdin = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
@@ -45,12 +47,14 @@ class LuaTests(unittest.TestCase):
         (bindir / "rex").chmod(0o755)
         # REXPASS_BIN must be one executable path: a tiny wrapper around `python -m rexpass`.
         script = bindir / "rexpass"
-        script.write_text(f'#!/bin/sh\nexec "{sys.executable}" -m rexpass "$@"\n')
+        script.write_text(WRAPPER.format(py=sys.executable))
         script.chmod(0o755)
+        self.bindir = bindir
         env = {
             "REXPASS_SOCK": str(self.sock),
             "REXPASS_VAULT": str(self.vault_path),
             "REXPASS_BIN": str(script),
+            "REXPASS_REX": str(bindir / "rex"),
             "FAKE_REX_LOG": str(self.log),
             "PATH": f"{bindir}:{os.environ['PATH']}",
         }
@@ -88,7 +92,13 @@ class LuaTests(unittest.TestCase):
         def rex_exec(argv, opts=None):
             argv = [str(a) for a in self._to_py(argv)]
             o = self._to_py(opts) if opts else {}
-            r = subprocess.run(argv, input=(o.get("stdin") or "").encode(), capture_output=True, timeout=20)
+            env = {**os.environ, **{k: str(v) for k, v in (o.get("env") or {}).items()}}
+            try:
+                r = subprocess.run(argv, input=(o.get("stdin") or "").encode(), capture_output=True,
+                                   timeout=20, env=env)
+            except FileNotFoundError as e:
+                self.exec_results.append((argv, {"error": str(e)}))
+                return None, str(e)
             res = {"ok": r.returncode == 0, "code": r.returncode,
                    "stdout": r.stdout.decode(), "stderr": r.stderr.decode()}
             self.exec_results.append((argv, res))
@@ -228,6 +238,96 @@ class LuaTests(unittest.TestCase):
                 break
             threading.Event().wait(0.1)
         self.assertFalse(rexpass.agent_alive())
+
+    # ---- finding rexpass and rex when PATH is minimal (a Rex server started from the desktop)
+
+    def _minimal_world(self, *, rexpass_in=None, rex_in=None, shell=None):
+        """HOME with the programs in `rexpass_in`/`rex_in`, PATH reduced to /usr/bin:/bin, no overrides."""
+        home = Path(self.tmp.name) / "home"
+        home.mkdir(exist_ok=True)
+        for folder, name, text in ((rexpass_in, "rexpass", WRAPPER.format(py=sys.executable)),
+                                   (rex_in, "rex", FAKE_REX)):
+            if folder:
+                folder = Path(folder)
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text(text)
+                (folder / name).chmod(0o755)
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "SHELL": shell or "/bin/false"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        os.environ.pop("REXPASS_BIN", None)
+        os.environ.pop("REXPASS_REX", None)
+        self.vault.put("srv", username="root", password="pw-minimal")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        return home, self.lua.execute(rexpass.lua_file().read_text())  # fresh module, fresh cache
+
+    def test_finds_programs_in_local_bin_with_minimal_path(self):
+        home = Path(self.tmp.name) / "home"
+        self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=home / ".local" / "bin")
+        self.run_action("rexpass_type")
+        # rexpass was found in ~/.local/bin, and its own `rex send` was found via the PATH Lua passed on
+        self.assertEqual(self.rex_calls(), [{"argv": ["send", "-b", "block:7"], "stdin": "pw-minimal"}])
+
+    def test_finds_homebrew_style_folder_for_rex(self):
+        home = Path(self.tmp.name) / "home"
+        other = Path(self.tmp.name) / "elsewhere"  # not a well-known folder: pinned via module setting
+        _, M = self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=other)
+        M.rex = str(other / "rex")
+        self.run_action("rexpass_type")
+        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
+
+    def test_module_settings_override_discovery(self):
+        odd = Path(self.tmp.name) / "odd"
+        _, M = self._minimal_world(rexpass_in=odd, rex_in=odd)
+        M.bin, M.rex = str(odd / "rexpass"), str(odd / "rex")
+        self.run_action("rexpass_type")
+        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
+
+    def test_falls_back_to_login_shell_lookup(self):
+        odd = Path(self.tmp.name) / "somewhere" / "deep"
+        fake_shell = Path(self.tmp.name) / "fakeshell"
+        fake_shell.write_text(
+            "#!/bin/sh\n"
+            f'[ "$1" = "-lic" ] || exit 2\n'
+            f'case "$2" in\n'
+            f'  "command -v rexpass") echo "{odd}/rexpass";;\n'
+            f'  "command -v rex") echo "{odd}/rex";;\n'
+            f'esac\n')
+        fake_shell.chmod(0o755)
+        self._minimal_world(rexpass_in=odd, rex_in=odd, shell=str(fake_shell))
+        self.run_action("rexpass_type")
+        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
+
+    def test_not_found_anywhere_reports_what_was_tried(self):
+        self._minimal_world()  # nothing installed, login shell finds nothing
+        self.run_action("rexpass_type")
+        item = self.pick_calls[0]["items"][0]
+        self.assertIn("Cannot run rexpass", item["title"])
+        self.assertIn("tried: rexpass", item["subtitle"])
+        self.assertEqual(self.rex_calls(), [])
+
+    def test_unlock_pane_uses_discovered_rex_and_rexpass(self):
+        home = Path(self.tmp.name) / "home"
+        self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=home / ".local" / "bin")
+        self.lua.globals().rex.exec  # (mock already installed)
+        # no agent -> locked -> picking the row opens the pane
+        rexpass.agent_request("lock")
+        for _ in range(50):
+            if not rexpass.agent_alive():
+                break
+            threading.Event().wait(0.1)
+        self.pick_answer = lambda items: items[0]["id"]
+        self.run_action("rexpass_type")
+        argv = self.rex_calls()[0]["argv"]
+        self.assertEqual(argv[:3], ["split", "-s", "sess1"])
+        self.assertEqual(argv[-2:], [str(home / ".local" / "bin" / "rexpass"), "unlock"])
+
+    def test_module_exposes_settings(self):
+        M = self.lua.execute(rexpass.lua_file().read_text())
+        self.assertEqual(M.bin, os.environ["REXPASS_BIN"])
+        self.assertEqual(M.rex, os.environ["REXPASS_REX"])
 
     def test_rexpass_binary_missing_is_reported_not_crashed(self):
         with mock.patch.dict(os.environ, {"REXPASS_BIN": "/nonexistent/rexpass"}):
