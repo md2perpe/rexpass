@@ -32,6 +32,8 @@
 local M = {}
 M.bin = os.getenv("REXPASS_BIN")
 M.rex = os.getenv("REXPASS_REX")
+-- Seconds to wait before focusing the unlock pane (so the palette has closed by then).
+M.focus_delay = 0.4
 
 local function file_exists(path)
   if not (io and io.open) then return false end
@@ -126,6 +128,27 @@ local function describe_failure(r, err)
   return text:sub(1, 300)
 end
 
+-- `rex split` focuses the new pane, but the palette closing afterwards can hand focus back to the
+-- old one. So focus the new block again a moment later, from a detached background command
+-- (`rex block focus`), which outlives this action. Best effort: failures are only logged.
+local function focus_later(ctx, json_text)
+  local ok, info = pcall(rex.json.decode, json_text or "")
+  local id = ok and type(info) == "table" and type(info.block_ids) == "table" and info.block_ids[1]
+  if not id then
+    rex.log("error", "rexpass: could not read the new pane's id, so it is not focused again")
+    return
+  end
+  local argv = { "/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"', "sh", tostring(M.focus_delay),
+                 rexbin(), "block", "focus" }
+  if ctx.session_id then
+    argv[#argv + 1] = "-s"
+    argv[#argv + 1] = ctx.session_id
+  end
+  argv[#argv + 1] = id
+  local started, err = pcall(function() return rex.exec.start(argv, { detach = true, env = child_env() }) end)
+  if not started then rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(err)) end
+end
+
 -- Open an unlock pane next to the current one. The pane runs `rexpass unlock`, where the
 -- master password is typed with a normal masked prompt, and closes when it finishes.
 local function open_unlock_pane(ctx)
@@ -134,11 +157,14 @@ local function open_unlock_pane(ctx)
     argv[#argv + 1] = "-s"
     argv[#argv + 1] = ctx.session_id
   end
-  for _, a in ipairs({ "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock", "--hold" }) do
+  for _, a in ipairs({ "--json", "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock", "--hold" }) do
     argv[#argv + 1] = a
   end
   local r, err = rex.exec(argv, { timeout = 10, env = child_env() })
-  if r and r.ok then return true end
+  if r and r.ok then
+    focus_later(ctx, r.stdout)
+    return true
+  end
   return false, describe_failure(r, err), table.concat(argv, " ")
 end
 

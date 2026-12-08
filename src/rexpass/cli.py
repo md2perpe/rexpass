@@ -457,10 +457,12 @@ def agent_request(op: str, **kw) -> dict:
             if not chunk:
                 break
             buf += chunk
-    except socket.timeout:
+    except OSError:  # timeout, reset or broken pipe: the agent went away (e.g. is shutting down)
         raise AgentUnavailable from None
     finally:
         s.close()
+    if not buf.strip():  # closed the connection without answering
+        raise AgentUnavailable
     try:
         return json.loads(buf)
     except ValueError:

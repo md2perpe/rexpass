@@ -187,6 +187,11 @@ class CliTests(Base):
             self.assertEqual(self.run_cli(["type", "srv"], "m"), 1)
 
 
+def socket_timeout():
+    import socket
+    return socket.timeout
+
+
 class AgentTests(Base):
     def start(self, idle=0, password="m", **entries):
         v = rexpass.Vault.create(self.path, password)
@@ -266,6 +271,31 @@ class AgentTests(Base):
         self.assertEqual(server.last, before)
         rexpass.agent_request("list")
         self.assertGreater(server.last, before)
+
+    def test_agent_vanishing_mid_request_counts_as_unavailable(self):
+        """A client that races an agent shutting down must not crash with ConnectionResetError."""
+        for failure in (ConnectionResetError, BrokenPipeError, socket_timeout()):
+            class Fake:
+                def settimeout(self, t): pass
+                def connect(self, p): pass
+                def sendall(self, b): pass
+                def close(self): pass
+                def recv(self, n): raise failure
+            with mock.patch.object(rexpass.socket, "socket", return_value=Fake()):
+                with self.assertRaises(rexpass.AgentUnavailable):
+                    rexpass.agent_request("ping")
+                self.assertFalse(rexpass.agent_alive())
+
+    def test_connection_closed_without_answer_counts_as_unavailable(self):
+        class Fake:
+            def settimeout(self, t): pass
+            def connect(self, p): pass
+            def sendall(self, b): pass
+            def close(self): pass
+            def recv(self, n): return b""
+        with mock.patch.object(rexpass.socket, "socket", return_value=Fake()):
+            with self.assertRaises(rexpass.AgentUnavailable):
+                rexpass.agent_request("ping")
 
     def test_stale_socket_is_replaced_and_live_one_is_not(self):
         import socket as sk

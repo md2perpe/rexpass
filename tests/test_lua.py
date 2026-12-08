@@ -32,6 +32,8 @@ with open(os.environ["FAKE_REX_LOG"], "a") as f:
 if os.environ.get("FAKE_REX_FAIL"):
     sys.stderr.write(os.environ["FAKE_REX_FAIL"] + "\\n")
     sys.exit(1)
+if sys.argv[1:2] == ["split"] and "--json" in sys.argv:
+    print(os.environ.get("FAKE_REX_OUT", '{"block_ids": ["block:42"], "window_id": "win:1"}'))
 """
 
 
@@ -69,6 +71,7 @@ class LuaTests(unittest.TestCase):
         self.addCleanup(k.stop)
         self.vault = rexpass.Vault.create(self.vault_path, "m")
         self.exec_results = []  # what Lua saw from rex.exec
+        self.started, self.procs = [], []  # rex.exec.start calls and their processes
         self.pick_calls = []
         self.pick_answer = lambda items: None
         self.logs = []
@@ -107,6 +110,17 @@ class LuaTests(unittest.TestCase):
             self.exec_results.append((argv, res))
             return self.lua.table_from(res)
 
+        def rex_exec_start(argv, opts=None):
+            argv = [str(a) for a in self._to_py(argv)]
+            o = self._to_py(opts) if opts else {}
+            # Real Rex stops non-detached commands when the action returns; require detach like the docs.
+            assert o.get("detach") is True, "rex.exec.start without detach=true would be killed"
+            env = {**os.environ, **{k: str(v) for k, v in (o.get("env") or {}).items()}}
+            self.started.append((argv, o))
+            self.procs.append(subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            return self.lua.table_from({})
+
         def pick(opts):
             o = self._to_py(opts)
             self.pick_calls.append(o)
@@ -119,7 +133,7 @@ class LuaTests(unittest.TestCase):
             self.logs.append(" ".join(str(x) for x in a))
 
         g = self.lua.globals()
-        g.py_exec, g.py_pick, g.py_decode, g.py_log = rex_exec, pick, decode, log
+        g.py_exec, g.py_start, g.py_pick, g.py_decode, g.py_log = rex_exec, rex_exec_start, pick, decode, log
         self.lua.execute("""
             rex = { actions = {}, ui = {}, json = {} }
             rex.action = function(d)
@@ -133,16 +147,23 @@ class LuaTests(unittest.TestCase):
               end
               rex.actions[d.name] = d
             end
-            rex.exec = py_exec
+            rex.exec = setmetatable({ start = py_start }, { __call = function(_, argv, opts) return py_exec(argv, opts) end })
             rex.ui.pick = py_pick
             rex.json.decode = py_decode
             rex.log = py_log
         """)
-        self.lua.execute(rexpass.lua_file().read_text())
+        self.M = self.lua.execute(rexpass.lua_file().read_text())
 
     def run_action(self, name, **ctx):
         ctx = {"block_id": "block:7", "session_id": "sess1", **ctx}
         self.lua.globals().rex.actions[name].run(self.lua.table_from(ctx), self.lua.table_from({}))
+        self.wait_background()
+
+    def wait_background(self):
+        """Let detached commands (the delayed focus) finish before looking at what rex was asked to do."""
+        for p in self.procs:
+            p.wait(10)
+        self.procs.clear()
 
     def rex_calls(self):
         if not self.log.exists():
@@ -210,9 +231,10 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(len(items), 1)
         self.assertIn("locked", items[0]["title"].lower())
         calls = self.rex_calls()
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), 2)  # the split, then the delayed focus
         argv = calls[0]["argv"]
         self.assertEqual(argv[:3], ["split", "-s", "sess1"])
+        self.assertIn("--json", argv)
         self.assertIn("--split=below", argv)
         self.assertEqual(argv[-3:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
         self.assertEqual(argv[argv.index("--") + 1:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
@@ -378,6 +400,43 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(row["title"], "Could not type the password")
         self.assertIn("connection refused", row["subtitle"])
         self.assertNotIn("SECRET-NOT-IN-UI", json.dumps([self.pick_calls, self.logs]))
+
+    # ---- the unlock pane gets focus even though closing the palette may hand focus back
+
+    def test_unlock_pane_is_focused_after_the_palette_closes(self):
+        self.run_action("rexpass_unlock")
+        calls = self.rex_calls()
+        self.assertEqual(calls[0]["argv"][:2], ["split", "-s"])
+        self.assertEqual(calls[1]["argv"], ["block", "focus", "-s", "sess1", "block:42"])
+        argv, opts = self.started[0]
+        self.assertTrue(opts["detach"])  # outlives the action
+        self.assertEqual(argv[:3], ["/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"'])
+        self.assertEqual(argv[4], "0.4")  # waits for the palette to close first
+
+    def test_focus_delay_is_configurable(self):
+        self.M.focus_delay = 0.01
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.started[0][0][4], "0.01")
+
+    def test_unreadable_split_output_means_no_refocus_but_no_error_row(self):
+        with mock.patch.dict(os.environ, {"FAKE_REX_OUT": "not json"}):
+            self.run_action("rexpass_unlock")
+        self.assertEqual([c["argv"][0] for c in self.rex_calls()], ["split"])  # no focus call
+        self.assertEqual(self.pick_calls, [])  # the pane did open, so nothing to complain about
+        self.assertTrue(any("not focused again" in l for l in self.logs))
+
+    def test_missing_exec_start_is_tolerated(self):
+        self.lua.execute('''
+          rex.exec = function() return { ok = true, code = 0, stdout = '{"block_ids":["b1"]}', stderr = "" } end
+        ''')
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.pick_calls, [])
+        self.assertTrue(any("could not focus" in l for l in self.logs))
+
+    def test_failed_split_does_not_try_to_focus(self):
+        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "boom"}):
+            self.run_action("rexpass_unlock")
+        self.assertEqual(self.started, [])
 
     def test_rexpass_binary_missing_is_reported_not_crashed(self):
         with mock.patch.dict(os.environ, {"REXPASS_BIN": "/nonexistent/rexpass"}):

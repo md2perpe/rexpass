@@ -95,6 +95,10 @@ Därefter `rex config check` och `rex config reload`. Följande actions dyker up
 Listan visar bara namn, användarnamn och URL. Lösenordet skrivs av `rexpass type` via `rex send`, så det går
 aldrig genom Lua. Är valvet låst visar listan "Vault is locked: unlock…" som öppnar en pane för huvudlösenordet.
 
+Unlock-panen som öppnas när valvet är låst får fokus. `rex split` fokuserar den nya panen, men när paletten
+stängs kan fokus gå tillbaka, så Lua-koden fokuserar den igen en kort stund senare (`rex block focus`, 0,4 s).
+Ändra fördröjningen med `require("rexpass").focus_delay = 0.8` (sekunder) om fokus ändå hamnar fel.
+
 Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 mot en mock av Rex-API:t
 (`tests/test_lua.py`, kräver `lupa`), men **inte provad i en riktig Rex**.
 
