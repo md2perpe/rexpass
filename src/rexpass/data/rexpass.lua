@@ -105,6 +105,27 @@ local function rexpass(args, stdin)
   return rex.exec(argv, { timeout = 10, stdin = stdin, env = child_env() })
 end
 
+-- A config action has no output of its own, so failures are shown in a prompt row (and logged).
+-- Prompts only work inside an action's run function and functions it calls directly.
+local function show_problem(title, detail, command)
+  rex.log("error", "rexpass: " .. title .. ": " .. tostring(detail))
+  rex.ui.pick({
+    title = "rexpass",
+    items = { { id = NOTHING, title = title, subtitle = detail, detail = command, icon = "gear" } },
+  })
+end
+
+-- A short, single-string description of a failed rex.exec result (or of its `nil, err`).
+local function describe_failure(r, err)
+  if not r then return tostring(err) end
+  local text = r.stderr or ""
+  if text:match("^%s*$") then text = r.stdout or "" end
+  text = text:gsub("^%s+", "")
+  text = text:gsub("%s+$", "")
+  if text == "" then text = "exit code " .. tostring(r.code) end
+  return text:sub(1, 300)
+end
+
 -- Open an unlock pane next to the current one. The pane runs `rexpass unlock`, where the
 -- master password is typed with a normal masked prompt, and closes when it finishes.
 local function open_unlock_pane(ctx)
@@ -113,13 +134,17 @@ local function open_unlock_pane(ctx)
     argv[#argv + 1] = "-s"
     argv[#argv + 1] = ctx.session_id
   end
-  for _, a in ipairs({ "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock" }) do
+  for _, a in ipairs({ "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock", "--hold" }) do
     argv[#argv + 1] = a
   end
   local r, err = rex.exec(argv, { timeout = 10, env = child_env() })
-  if not r or not r.ok then
-    rex.log("error", "rexpass: could not open unlock pane: " .. tostring(err or (r and r.stderr)))
-  end
+  if r and r.ok then return true end
+  return false, describe_failure(r, err), table.concat(argv, " ")
+end
+
+local function unlock_with_feedback(ctx)
+  local ok, detail, command = open_unlock_pane(ctx)
+  if not ok then show_problem("Could not open the unlock pane", detail, command) end
 end
 
 -- Show the entries and return the chosen entry name (or nil).
@@ -154,7 +179,7 @@ local function choose(ctx, title)
 
   local id = rex.ui.pick({ title = title, placeholder = "Search entries…", items = items })
   if id == UNLOCK then
-    open_unlock_pane(ctx)
+    unlock_with_feedback(ctx)
     return nil
   end
   if id == NOTHING then return nil end
@@ -170,7 +195,7 @@ local function type_entry(ctx, name, flags)
   for _, f in ipairs(flags) do argv[#argv + 1] = f end
   local r, err = rexpass(argv)
   if not r or not r.ok then
-    rex.log("error", "rexpass type failed: " .. tostring(err or (r and r.stderr)))
+    show_problem("Could not type the password", describe_failure(r, err), bin() .. " " .. table.concat(argv, " "))
   end
 end
 
@@ -200,7 +225,7 @@ rex.action({
   title = "rexpass: unlock",
   category = "rexpass",
   description = "Open a pane to unlock the vault (master password is asked in the pane).",
-  run = function(ctx, args) open_unlock_pane(ctx) end,
+  run = function(ctx, args) unlock_with_feedback(ctx) end,
 })
 
 rex.action({
@@ -211,7 +236,7 @@ rex.action({
   run = function(ctx, args)
     local r, err = rexpass({ "lock" })
     if not r or not r.ok then
-      rex.log("error", "rexpass lock failed: " .. tostring(err or (r and r.stderr)))
+      show_problem("Could not lock the vault", describe_failure(r, err), bin() .. " lock")
     end
   end,
 })

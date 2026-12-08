@@ -487,13 +487,20 @@ def _harden_process() -> None:
         pass
 
 
+def _not_available(args) -> VaultError:
+    """Why --agent-only found no agent: there is no vault at all, or it is just locked."""
+    if not args.vault.exists():
+        return VaultError(f"No vault at {args.vault}. Run `rexpass init` first.")
+    return Locked("Vault is locked. Run `rexpass unlock` in a terminal.")
+
+
 def load_entry(args, name: str) -> tuple[str, dict]:
     """Entry via the agent if one is unlocked, otherwise by asking for the master password."""
     try:
         r = agent_request("get", name=name, vault=_vault_id(args.vault))
     except AgentUnavailable:
         if args.agent_only:
-            raise Locked("Vault is locked. Run `rexpass unlock` in a terminal.") from None
+            raise _not_available(args) from None
         return open_vault(args).resolve(name)
     if not r.get("ok"):
         raise VaultError(r.get("error", "Agent error."))
@@ -506,7 +513,7 @@ def load_entries(args) -> dict:
         r = agent_request("list", vault=_vault_id(args.vault))
     except AgentUnavailable:
         if args.agent_only:
-            raise Locked("Vault is locked. Run `rexpass unlock` in a terminal.") from None
+            raise _not_available(args) from None
         return {n: _public(e) for n, e in open_vault(args).entries.items()}
     if not r.get("ok"):
         raise VaultError(r.get("error", "Agent error."))
@@ -644,11 +651,50 @@ def cmd_lua(args):
     print('    rex.bind("cmd+shift+p", "rexpass_type")   -- pick your own keys')
 
 
+NO_INPUT = "No input available (end of file). Is this running in a terminal that can be typed into?"
+
+
+def _hold(prompt: str) -> None:
+    try:
+        input(prompt)
+    except EOFError:
+        pass
+
+
+def _prompt_vault(args) -> Vault:
+    """Ask for the master password; with --hold a wrong one may be retried (3 tries)."""
+    if not args.vault.exists():
+        raise VaultError(f"No vault at {args.vault}. Run `rexpass init` first.")
+    tries = 3 if args.hold else 1
+    for attempt in range(tries):
+        try:
+            return Vault.open(args.vault, ask_master())
+        except VaultError as e:
+            if "master password" not in str(e) or attempt == tries - 1:
+                raise
+            print(f"rexpass: {e} Try again.", file=sys.stderr)
+    raise AssertionError("unreachable")
+
+
 def cmd_unlock(args):
+    try:
+        _unlock(args)
+    except (VaultError, EOFError) as e:
+        if not args.hold:
+            raise
+        # Running in a pane that closes when the command exits: keep the message readable.
+        print(f"rexpass: {e if isinstance(e, VaultError) else NO_INPUT}", file=sys.stderr)
+        _hold("Press Enter to close…")
+        raise SystemExit(1) from None
+    if args.hold:
+        time.sleep(1.5)  # let "Unlocked." be read before the pane closes
+
+
+def _unlock(args):
     if agent_alive():
         print("Already unlocked.")
         return
-    vault = Vault.open(args.vault, ask_master())
+    vault = _prompt_vault(args)
     idle = args.timeout * 60
     server = AgentServer(vault, sock_path(), idle)
     when = f"after {args.timeout} min idle" if idle else "never (until `rexpass lock`)"
@@ -754,6 +800,9 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser("unlock", help="unlock once and keep the vault available to other commands")
     u.add_argument("-t", "--timeout", type=int, default=DEFAULT_IDLE_MINUTES,
                    help=f"auto-lock after this many idle minutes (default {DEFAULT_IDLE_MINUTES}, 0 = never)")
+    u.add_argument("--hold", action="store_true",
+                   help="for panes that close when the command exits: allow 3 password tries, wait for Enter "
+                        "after an error, and linger briefly after success")
     u.add_argument("--foreground", action="store_true", help="do not detach (for service managers/debugging)")
     u.set_defaults(fn=cmd_unlock)
     sub.add_parser("lock", help="stop the agent").set_defaults(fn=cmd_lock)
@@ -778,7 +827,10 @@ def main(argv=None) -> int:
     except VaultError as e:
         print(f"rexpass: {e}", file=sys.stderr)
         return 1
-    except (KeyboardInterrupt, EOFError):
+    except EOFError:
+        print(f"rexpass: {NO_INPUT}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
         print(file=sys.stderr)
         return 130
     return 0

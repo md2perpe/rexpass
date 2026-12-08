@@ -29,6 +29,9 @@ import json, os, sys
 stdin = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
 with open(os.environ["FAKE_REX_LOG"], "a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "stdin": stdin.decode()}) + "\\n")
+if os.environ.get("FAKE_REX_FAIL"):
+    sys.stderr.write(os.environ["FAKE_REX_FAIL"] + "\\n")
+    sys.exit(1)
 """
 
 
@@ -211,8 +214,8 @@ class LuaTests(unittest.TestCase):
         argv = calls[0]["argv"]
         self.assertEqual(argv[:3], ["split", "-s", "sess1"])
         self.assertIn("--split=below", argv)
-        self.assertEqual(argv[-2:], [os.environ["REXPASS_BIN"], "unlock"])
-        self.assertEqual(argv[argv.index("--") + 1:], [os.environ["REXPASS_BIN"], "unlock"])
+        self.assertEqual(argv[-3:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
+        self.assertEqual(argv[argv.index("--") + 1:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
 
     def test_locked_and_user_dismisses(self):
         self.run_action("rexpass_type")
@@ -224,6 +227,15 @@ class LuaTests(unittest.TestCase):
         self.run_action("rexpass_type")
         self.assertIn("empty", self.pick_calls[0]["items"][0]["title"].lower())
         self.assertEqual(self.rex_calls(), [])  # picking the info row does nothing
+
+    def test_missing_vault_is_not_reported_as_locked(self):
+        self.vault_path.unlink()  # `rexpass init` was never run
+        self.pick_answer = lambda items: items[0]["id"]
+        self.run_action("rexpass_type")
+        row = self.pick_calls[0]["items"][0]
+        self.assertEqual(row["title"], "rexpass failed")
+        self.assertIn("rexpass init", row["subtitle"])
+        self.assertEqual(self.rex_calls(), [])  # and no pointless unlock pane
 
     def test_unlock_action(self):
         self.run_action("rexpass_unlock")
@@ -322,12 +334,50 @@ class LuaTests(unittest.TestCase):
         self.run_action("rexpass_type")
         argv = self.rex_calls()[0]["argv"]
         self.assertEqual(argv[:3], ["split", "-s", "sess1"])
-        self.assertEqual(argv[-2:], [str(home / ".local" / "bin" / "rexpass"), "unlock"])
+        self.assertEqual(argv[-3:], [str(home / ".local" / "bin" / "rexpass"), "unlock", "--hold"])
 
     def test_module_exposes_settings(self):
         M = self.lua.execute(rexpass.lua_file().read_text())
         self.assertEqual(M.bin, os.environ["REXPASS_BIN"])
         self.assertEqual(M.rex, os.environ["REXPASS_REX"])
+
+    # ---- failures are shown to the user instead of vanishing into the log
+
+    def test_failing_split_is_shown(self):
+        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "error: no such session"}):
+            self.pick_answer = lambda items: items[0]["id"]  # locked -> pick the unlock row
+            self.run_action("rexpass_type")
+        self.assertEqual(len(self.pick_calls), 2)
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not open the unlock pane")
+        self.assertIn("no such session", row["subtitle"])
+        self.assertIn("split", row["detail"])  # the command that was tried
+        self.assertTrue(any("unlock pane" in l for l in self.logs))
+
+    def test_unlock_action_shows_failure(self):
+        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "boom"}):
+            self.run_action("rexpass_unlock")
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "Could not open the unlock pane")
+
+    def test_rex_not_runnable_is_shown(self):
+        with mock.patch.dict(os.environ, {"REXPASS_REX": "/nonexistent/rex"}):
+            self.lua.execute(rexpass.lua_file().read_text())
+            self.run_action("rexpass_unlock")
+        row = self.pick_calls[0]["items"][0]
+        self.assertEqual(row["title"], "Could not open the unlock pane")
+        self.assertIn("/nonexistent/rex", row["detail"])
+
+    def test_failing_type_is_shown_without_the_password(self):
+        self.vault.put("srv", password="SECRET-NOT-IN-UI")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "rex: connection refused"}):
+            self.run_action("rexpass_type")
+        self.assertEqual(len(self.pick_calls), 2)
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not type the password")
+        self.assertIn("connection refused", row["subtitle"])
+        self.assertNotIn("SECRET-NOT-IN-UI", json.dumps([self.pick_calls, self.logs]))
 
     def test_rexpass_binary_missing_is_reported_not_crashed(self):
         with mock.patch.dict(os.environ, {"REXPASS_BIN": "/nonexistent/rexpass"}):

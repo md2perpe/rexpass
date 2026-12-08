@@ -337,6 +337,77 @@ class AgentTests(Base):
         self.assertFalse(t.is_alive())
 
 
+class UnlockPromptTests(Base):
+    def args(self, **kw):
+        import argparse
+        return argparse.Namespace(vault=self.path, hold=False, **kw)
+
+    def test_missing_vault_says_so(self):
+        with self.assertRaisesRegex(rexpass.VaultError, "rexpass init"):
+            rexpass._prompt_vault(self.args())
+
+    def test_agent_only_without_vault_is_not_locked(self):
+        # exit code 1 (a real problem), not 3 (just locked)
+        with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "--agent-only", "ls", "--json"]), 1)
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "--agent-only", "get", "x"]), 1)
+
+    def test_wrong_password_without_hold_fails_at_once(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("getpass.getpass", side_effect=["bad", "m"]) as g, \
+             self.assertRaises(rexpass.VaultError):
+            rexpass._prompt_vault(self.args())
+        self.assertEqual(g.call_count, 1)
+
+    def test_hold_allows_three_tries(self):
+        rexpass.Vault.create(self.path, "m")
+        a = self.args()
+        a.hold = True
+        with mock.patch("getpass.getpass", side_effect=["bad", "worse", "m"]):
+            v = rexpass._prompt_vault(a)
+        self.assertEqual(v.password, "m")
+        with mock.patch("getpass.getpass", side_effect=["1", "2", "3", "m"]) as g, \
+             self.assertRaises(rexpass.VaultError):
+            rexpass._prompt_vault(a)
+        self.assertEqual(g.call_count, 3)
+
+    def test_end_of_input_is_explained_not_silent(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("getpass.getpass", side_effect=EOFError), \
+             mock.patch("sys.stderr", new=io.StringIO()) as err:
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "get", "x", "--show"]), 1)
+        self.assertIn("No input available", err.getvalue())
+
+    def test_unlock_hold_explains_end_of_input_and_waits(self):
+        rexpass.Vault.create(self.path, "m")
+        a = self.args(timeout=15, foreground=False)
+        a.hold = True
+        with mock.patch("getpass.getpass", side_effect=EOFError), \
+             mock.patch("builtins.input") as inp, \
+             mock.patch("sys.stderr", new=io.StringIO()) as err, \
+             self.assertRaises(SystemExit) as cm:
+            rexpass.cmd_unlock(a)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("No input available", err.getvalue())
+        inp.assert_called_once()
+
+    def test_ctrl_c_is_still_quiet(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("getpass.getpass", side_effect=KeyboardInterrupt):
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "get", "x"]), 130)
+
+    def test_cmd_unlock_hold_path(self):
+        a = self.args(timeout=15, foreground=False)
+        a.hold = True
+        with mock.patch("builtins.input") as inp, \
+             mock.patch("sys.stderr", new=io.StringIO()) as err, \
+             self.assertRaises(SystemExit) as cm:
+            rexpass.cmd_unlock(a)
+        self.assertEqual(cm.exception.code, 1)
+        self.assertIn("rexpass init", err.getvalue())
+        inp.assert_called_once()
+
+
 class PackagingTests(Base):
     def test_version_flag(self):
         with mock.patch("sys.stdout", new=io.StringIO()) as out, self.assertRaises(SystemExit) as cm:
@@ -410,6 +481,57 @@ class DaemonTests(Base):
                 break
             time.sleep(0.1)
         self.assertFalse(self.sock.exists())
+
+
+class HoldPaneTests(Base):
+    """`unlock --hold` in a real pty, like the pane Rex opens: errors must stay readable."""
+
+    def _run(self, answers, timeout=20):
+        """Feed `answers` = [(token, reply), ...] in order, each once its token appears in NEW output."""
+        import pty, select, subprocess, sys
+        env = {**os.environ, "REXPASS_VAULT": str(self.path), "REXPASS_SOCK": str(self.sock)}
+        m, s = pty.openpty()
+        p = subprocess.Popen([sys.executable, "-m", "rexpass", "unlock", "--hold", "-t", "1"],
+                             stdin=s, stdout=s, stderr=s, env=env, start_new_session=True)
+        os.close(s)
+        buf, seen, t0, pending = b"", 0, time.time(), list(answers)
+        while p.poll() is None and time.time() - t0 < timeout:
+            if select.select([m], [], [], 0.2)[0]:
+                try:
+                    buf += os.read(m, 4096)
+                except OSError:
+                    break
+                if pending and buf.find(pending[0][0], seen) != -1:
+                    os.write(m, pending.pop(0)[1])
+                    seen = len(buf)
+        p.wait(timeout)
+        os.close(m)
+        return p.returncode, buf
+
+    def test_missing_vault_keeps_message_until_enter(self):
+        rc, out = self._run([(b"Press Enter", b"\n")])
+        self.assertIn(b"No vault at", out)
+        self.assertIn(b"rexpass init", out)
+        self.assertIn(b"Press Enter to close", out)  # without --hold the pane would just vanish
+        self.assertEqual(rc, 1)
+
+    def test_wrong_password_can_be_retried(self):
+        rexpass.Vault.create(self.path, "m").put("a", password="x")
+        self.addCleanup(lambda: rexpass.agent_alive() and rexpass.agent_request("lock"))
+        rc, out = self._run([(b"Master password", b"nope\n"), (b"Master password", b"m\n")])
+        self.assertIn(b"Try again", out)
+        self.assertIn(b"Unlocked", out)
+        self.assertEqual(rc, 0)
+        self.assertTrue(rexpass.agent_alive())
+
+    def test_three_wrong_passwords_then_waits_for_enter(self):
+        rexpass.Vault.create(self.path, "m")
+        rc, out = self._run([(b"Master password", b"1\n"), (b"Master password", b"2\n"),
+                             (b"Master password", b"3\n"), (b"Press Enter", b"\n")])
+        self.assertIn(b"Wrong master password", out)
+        self.assertIn(b"Press Enter to close", out)
+        self.assertEqual(rc, 1)
+        self.assertFalse(rexpass.agent_alive())
 
 
 if __name__ == "__main__":
