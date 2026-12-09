@@ -422,6 +422,22 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(len(self.splits), 1)
         self.assertEqual(self.pick_calls, [])
 
+    def test_lock_action_confirms_when_it_locked(self):
+        self.start_agent()
+        self.run_action("rexpass_lock")
+        self.assertEqual(len(self.pick_calls), 1)
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "The vault is locked")
+        self.assertEqual(self.logs, [])  # a confirmation is not an error
+
+    def test_lock_action_says_when_there_was_nothing_to_lock(self):
+        self.run_action("rexpass_lock")  # no agent
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "The vault was not unlocked")
+
+    def test_lock_action_failure_is_an_error_row(self):
+        self.lua.execute('rex.exec = function() return nil, "no such file" end')
+        self.run_action("rexpass_lock")
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "Could not lock the vault")
+
     def test_lock_action_stops_agent(self):
         self.start_agent()
         self.assertTrue(rexpass.agent_alive())

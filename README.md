@@ -90,7 +90,7 @@ rex.bind("cmd+shift+l", "rexpass_login")
 
 Därefter `rex config check` och `rex config reload`. Följande actions dyker upp i kommandopaletten:
 `rexpass: type password`, `type password + Enter`, `type username, Tab, password, Enter`, `add entry`, `unlock` och `lock`.
-Listan visar bara namn, användarnamn och URL. Är valvet låst visar listan "Vault is locked: unlock…" som
+Listan visar bara namn, användarnamn och URL. `rexpass: lock` bekräftar med en rad ("The vault is locked") i paletten; Rex har inget meddelande-API för config-actions, så Enter eller Esc stänger raden. Är valvet låst visar listan "Vault is locked: unlock…" som
 öppnar en pane för huvudlösenordet.
 
 `rexpass: add entry` registrerar ett nytt lösenord: namn och användarnamn (valfritt) anges i paletten (`rex.ui.input`),

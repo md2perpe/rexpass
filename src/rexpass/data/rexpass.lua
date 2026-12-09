@@ -113,12 +113,16 @@ end
 
 -- A config action has no output of its own, so failures are shown in a prompt row (and logged).
 -- Prompts only work inside an action's run function and functions it calls directly.
-local function show_problem(title, detail, command)
-  rex.log("error", "rexpass: " .. title .. ": " .. tostring(detail))
+local function show_notice(title, detail, command)
   rex.ui.pick({
     title = "rexpass",
     items = { { id = NOTHING, title = title, subtitle = detail, detail = command, icon = "gear" } },
   })
+end
+
+local function show_problem(title, detail, command)
+  rex.log("error", "rexpass: " .. title .. ": " .. tostring(detail))
+  show_notice(title, detail, command)
 end
 
 -- Remove every occurrence of `secret` from `text` (plain-text match, no patterns).
@@ -399,6 +403,11 @@ rex.action({
     local r, err = rexpass({ "lock" })
     if not r or not r.ok then
       show_problem("Could not lock the vault", describe_failure(r, err), bin() .. " lock")
+    elseif (r.stdout or ""):match("^%s*Locked") then
+      -- Rex has no toast API for config actions, so confirm in a one-row prompt (Enter or Esc closes it).
+      show_notice("The vault is locked", "The master password is forgotten. Unlock with “rexpass: unlock”.")
+    else
+      show_notice("The vault was not unlocked", "Nothing to lock.")
     end
   end,
 })
