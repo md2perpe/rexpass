@@ -65,6 +65,7 @@ class LuaTests(unittest.TestCase):
         self.splits = []  # arguments of rex.session.new_split
         self.typed = []  # (creator, method, params) of rex.block.call
         self.focused = []  # arguments of rex.session.focus_block
+        self.supported = {"write", "input"}  # terminal methods the pretend server has
         self.violations = []  # documented constraints that the script broke
         self.split_answer = lambda spec: self.lua.table_from({"block_ids": self.lua.table_from(["block:42"])})
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
@@ -130,8 +131,12 @@ class LuaTests(unittest.TestCase):
         def block_call(creator, method, params=None):
             p = self._to_py(params) if params else {}
             self.typed.append((creator, method, p))
-            if (creator, method) != (CREATOR, "input"):
-                self.violations.append(f"unexpected call {creator}.{method}")
+            if creator != CREATOR:
+                self.violations.append(f"unexpected creator {creator}")
+            if method not in self.supported:
+                return None, f"method not found: {method}"  # what a server without it answers
+            if method == "write" and not isinstance(p.get("data"), str):
+                self.violations.append(f"write needs a string `data`: {p!r}")
             for part in p.get("parts", []):
                 if len([k for k in ("text", "paste", "key") if k in part]) != 1 or set(part) - {"text", "paste", "key"}:
                     self.violations.append(f"bad input part {part!r}")
@@ -201,8 +206,9 @@ class LuaTests(unittest.TestCase):
             threading.Event().wait(0.1)
         self.fail("agent did not stop")
 
-    def typed_parts(self):
-        return [p["parts"] for _, _, p in self.typed]
+    def typed_data(self):
+        """What was typed, per call (for the default `write` method)."""
+        return [p["data"] for _, m, p in self.typed if m == "write"]
 
     def ui_and_logs(self):
         return json.dumps([self.pick_calls, self.logs])
@@ -226,7 +232,7 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(by_id["github"]["detail"], "https://github.com")
         self.assertNotIn("subtitle", by_id["bank"])  # empty fields are omitted, not ""
         # The password was typed with rex.block.call, into the focused block, without Enter...
-        self.assertEqual(self.typed, [(CREATOR, "input", {"block_id": "block:7", "parts": [{"text": "TOP-SECRET-pw"}]})])
+        self.assertEqual(self.typed, [(CREATOR, "write", {"block_id": "block:7", "data": "TOP-SECRET-pw"})])
         # ...and it appears nowhere a person could see it.
         self.assertNotIn("TOP-SECRET-pw", self.ui_and_logs())
         self.assertEqual(len(self.pick_calls), 1)  # no error row either
@@ -246,17 +252,14 @@ class LuaTests(unittest.TestCase):
         self.pick_answer = lambda items: "srv"
         self.run_action("rexpass_type_enter")
         self.run_action("rexpass_login")
-        self.assertEqual(self.typed_parts(), [
-            [{"text": "pw1"}, {"key": "enter"}],
-            [{"text": "root"}, {"key": "tab"}, {"text": "pw1"}, {"key": "enter"}],
-        ])
+        self.assertEqual(self.typed_data(), ["pw1\r", "root\tpw1\r"])
 
     def test_login_without_username_skips_the_empty_text(self):
         self.vault.put("srv", password="pw1")
         self.start_agent()
         self.pick_answer = lambda items: "srv"
         self.run_action("rexpass_login")
-        self.assertEqual(self.typed_parts(), [[{"key": "tab"}, {"text": "pw1"}, {"key": "enter"}]])
+        self.assertEqual(self.typed_data(), ["\tpw1\r"])
 
     def test_special_characters_pass_through_unchanged(self):
         pw = 'p"a\\s s\'$`\n\t€ü'
@@ -264,14 +267,14 @@ class LuaTests(unittest.TestCase):
         self.start_agent()
         self.pick_answer = lambda items: "odd"
         self.run_action("rexpass_type")
-        self.assertEqual(self.typed_parts(), [[{"text": pw}]])
+        self.assertEqual(self.typed_data(), [pw])
 
     def test_no_block_id_omits_target(self):
         self.vault.put("srv", password="pw1")
         self.start_agent()
         self.pick_answer = lambda items: "srv"
         self.lua.globals().rex.actions["rexpass_type"].run(self.lua.table_from({}), self.lua.table_from({}))
-        self.assertEqual(self.typed, [(CREATOR, "input", {"parts": [{"text": "pw1"}]})])  # Rex fills in the current block
+        self.assertEqual(self.typed, [(CREATOR, "write", {"data": "pw1"})])  # Rex fills in the current block
 
     def test_cancelled_pick_types_nothing(self):
         self.vault.put("srv", password="pw1")
@@ -454,14 +457,14 @@ class LuaTests(unittest.TestCase):
         home = Path(self.tmp.name) / "home"
         self._minimal_world(rexpass_in=home / ".local" / "bin")
         self.run_action("rexpass_type")
-        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
+        self.assertEqual(self.typed_data(), ["pw-minimal"])
 
     def test_module_setting_overrides_discovery(self):
         odd = Path(self.tmp.name) / "odd"
         _, M = self._minimal_world(rexpass_in=odd)
         M.bin = str(odd / "rexpass")
         self.run_action("rexpass_type")
-        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
+        self.assertEqual(self.typed_data(), ["pw-minimal"])
 
     def test_falls_back_to_login_shell_lookup(self):
         odd = Path(self.tmp.name) / "somewhere" / "deep"
@@ -475,7 +478,7 @@ class LuaTests(unittest.TestCase):
         fake_shell.chmod(0o755)
         self._minimal_world(rexpass_in=odd, shell=str(fake_shell))
         self.run_action("rexpass_type")
-        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
+        self.assertEqual(self.typed_data(), ["pw-minimal"])
 
     def test_not_found_anywhere_reports_what_was_tried(self):
         self._minimal_world()  # nothing installed, login shell finds nothing
@@ -551,7 +554,7 @@ class LuaTests(unittest.TestCase):
         self.pick_answer = lambda items: "srv"
         self.lua.execute('''
           rex.block.call = function(c, m, p)
-            error("invalid input " .. p.parts[1].text .. " (and again " .. p.parts[1].text .. ")")
+            error("invalid input " .. p.data .. " (and again " .. p.data .. ")")
           end
         ''')
         self.run_action("rexpass_type")
@@ -559,6 +562,55 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(row["title"], "Could not type the password")
         self.assertIn("invalid input ***", row["subtitle"])
         self.assertNotIn("SECRET-NOT-IN-UI", self.ui_and_logs())
+
+    def test_falls_back_to_input_when_write_is_missing(self):
+        self.vault.put("srv", username="root", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.supported = {"input"}
+        self.run_action("rexpass_login")
+        self.assertEqual([m for _, m, _ in self.typed], ["write", "input"])
+        self.assertEqual(self.typed[1][2]["parts"],
+                         [{"text": "root"}, {"key": "tab"}, {"text": "pw1"}, {"key": "enter"}])
+        self.assertEqual(len(self.pick_calls), 1)  # typed fine, no error row
+
+    def test_input_without_username_has_no_empty_text_part(self):
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.supported = {"input"}
+        self.run_action("rexpass_login")
+        self.assertEqual(self.typed[-1][2]["parts"], [{"key": "tab"}, {"text": "pw1"}, {"key": "enter"}])
+
+    def test_no_typing_method_available_lists_what_was_tried(self):
+        self.vault.put("srv", password="SECRET-NOT-IN-UI")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.supported = set()
+        self.run_action("rexpass_type")
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not type the password")
+        self.assertIn("write: method not found: write", row["subtitle"])
+        self.assertIn("input: method not found: input", row["subtitle"])
+        self.assertIn("rex block inspect", row["detail"])
+        self.assertNotIn("SECRET-NOT-IN-UI", self.ui_and_logs())
+
+    def test_a_real_failure_is_not_retried_with_another_method(self):
+        """Typing the password twice would be worse than failing."""
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.lua.execute('rex.block.call = function() return nil, "pane is gone" end')
+        self.run_action("rexpass_type")
+        self.assertEqual(self.pick_calls[1]["items"][0]["subtitle"], "write: pane is gone")
+
+    def test_method_order_is_configurable(self):
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.M.methods = self.lua.table_from(["input"])
+        self.run_action("rexpass_type")
+        self.assertEqual([m for _, m, _ in self.typed], ["input"])
 
     def test_block_call_returning_nothing_means_success(self):
         self.vault.put("srv", password="pw1")

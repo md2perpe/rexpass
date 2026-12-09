@@ -100,7 +100,7 @@ resultatet hinner läsas. Finns namnet redan får du ett felmeddelande; skriv ö
 Fältnamnen i `rex.ui.input` (`title`, `placeholder`) är gissade efter `rex.ui.pick`, så säg till om Rex klagar.
 
 Allt görs med Rex Lua-API:t, inte med kommandot `rex`: unlock-panen öppnas med `rex.session.new_split`
-(med `focus = true`, blocktypen `com.superlogical.terminal.shell`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "input", …)`.
+(med `focus = true`, blocktypen `com.superlogical.terminal.shell`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "write", …)` (och, om servern saknar `write`, `"input"`; ordningen ändras med `require("rexpass").methods = { "input", "write" }`). Saknas båda visar paletten vilka metoder som provats; `rex block inspect --json` visar vad din Rex-server erbjuder.
 
 **Avvägning:** när du väljer en post hämtar Lua användarnamn och lösenord från agenten
 (`rexpass get --json`) och skriver in dem. Lösenordet passerar alltså genom Lua-processen här, till skillnad

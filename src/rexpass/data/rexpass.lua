@@ -25,7 +25,7 @@
 --
 -- Secrets: the picker only sees entry names, usernames and URLs. When you choose an entry,
 -- this script fetches the username and password from the agent (`rexpass get --json`) and
--- types them into the pane with rex.block.call(..., "input", ...). So, unlike
+-- types them into the pane with rex.block.call(..., "write", ...). So, unlike
 -- `rexpass type` (which pipes the password straight to `rex send`), the password does pass
 -- through Lua here. It is never logged, shown, or kept longer than the call.
 --
@@ -38,6 +38,8 @@ local M = {}
 M.bin = os.getenv("REXPASS_BIN")
 -- The block creator that owns terminal blocks (first argument of rex.block.call, for typing).
 M.creator = "com.superlogical.terminal"
+-- Block methods used to type, tried in this order while the server says "method not found".
+M.methods = { "write", "input" }
 -- The flavor of block to create for the unlock pane (rex.layout.block{ flavor = ... }).
 M.flavor = "com.superlogical.terminal.shell"
 -- How the unlock pane is split off the current one (see rex.session.new_split): "vertical" stacks
@@ -234,17 +236,50 @@ local function choose(ctx, title)
   return id
 end
 
--- The pieces to type, in order: username, Tab, password, Enter (each only when asked for;
--- an empty username is skipped, since an empty text part is pointless).
-local function input_parts(cred, opts)
-  local parts = {}
-  if opts.user and type(cred.username) == "string" and cred.username ~= "" then
-    parts[#parts + 1] = { text = cred.username }
+-- What to type, in order: username, Tab, password, Enter (each only when asked for; an empty
+-- username is skipped). Two ways to hand it to a terminal block, depending on what the Rex
+-- server offers:
+--   write  { data = "user\tpassword\r" }                  bytes, as if typed
+--   input  { parts = { {text=…}, {key="tab"}, … } }        text and key presses
+local function typing_call(method, cred, opts)
+  local user = opts.user and type(cred.username) == "string" and cred.username ~= "" and cred.username or nil
+  if method == "write" then
+    return { data = (user or "") .. (opts.tab and "\t" or "") .. cred.password .. (opts.enter and "\r" or "") }
   end
+  local parts = {}
+  if user then parts[#parts + 1] = { text = user } end
   if opts.tab then parts[#parts + 1] = { key = "tab" } end
   parts[#parts + 1] = { text = cred.password }
   if opts.enter then parts[#parts + 1] = { key = "enter" } end
-  return parts
+  return { parts = parts }
+end
+
+local function is_missing_method(msg)
+  msg = tostring(msg):lower()
+  return msg:find("method not found", 1, true) ~= nil or msg:find("method_not_found", 1, true) ~= nil
+end
+
+-- Type the credentials into the current pane with the first method that exists.
+-- Returns true, or false and a message (with the password scrubbed out of it).
+local function type_credentials(ctx, cred, opts, secret)
+  local errors = {}
+  for _, method in ipairs(M.methods) do
+    local call = typing_call(method, cred, opts)
+    if ctx.block_id then call.block_id = ctx.block_id end
+    local ok, res, cerr = pcall(rex.block.call, M.creator, method, call)
+    call = nil
+    local msg
+    if not ok then
+      msg = scrub(res, secret)
+    elseif res == nil and cerr ~= nil then
+      msg = scrub(cerr, secret)
+    else
+      return true
+    end
+    errors[#errors + 1] = method .. ": " .. msg
+    if not is_missing_method(msg) then break end  -- a real failure: do not type it a second time
+  end
+  return false, table.concat(errors, "; ")
 end
 
 -- Fetch the entry's credentials from the agent and type them into the current pane.
@@ -265,14 +300,10 @@ local function type_entry(ctx, name, opts)
     return
   end
 
-  local call = { parts = input_parts(cred, opts) }
-  if ctx.block_id then call.block_id = ctx.block_id end
-  local ok, res, cerr = pcall(rex.block.call, M.creator, "input", call)
-  call, cred = nil, nil
+  local ok, msg = type_credentials(ctx, cred, opts, secret)
+  cred = nil
   if not ok then
-    show_problem("Could not type the password", scrub(res, secret), "rex.block.call input")
-  elseif res == nil and cerr ~= nil then
-    show_problem("Could not type the password", scrub(cerr, secret), "rex.block.call input")
+    show_problem("Could not type the password", msg, "rex.block.call " .. M.creator .. " (see `rex block inspect --json`)")
   end
 end
 
