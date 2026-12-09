@@ -25,7 +25,8 @@ from rexpass import cli as rexpass
 FAST = {"name": "scrypt", "n": 2**10, "r": 8, "p": 1}
 
 WRAPPER = '#!/bin/sh\nexec "{py}" -m rexpass "$@"\n'
-FLAVOR = "com.superlogical.terminal"
+CREATOR = "com.superlogical.terminal"  # owns terminal blocks: used for typing
+FLAVOR = "com.superlogical.terminal.shell"  # what to create for a new pane
 
 
 @unittest.skipIf(lua51 is None, "lupa not installed")
@@ -119,7 +120,7 @@ class LuaTests(unittest.TestCase):
         def block_call(creator, method, params=None):
             p = self._to_py(params) if params else {}
             self.typed.append((creator, method, p))
-            if (creator, method) != (FLAVOR, "input"):
+            if (creator, method) != (CREATOR, "input"):
                 self.violations.append(f"unexpected call {creator}.{method}")
             for part in p.get("parts", []):
                 if len([k for k in ("text", "paste", "key") if k in part]) != 1 or set(part) - {"text", "paste", "key"}:
@@ -208,7 +209,7 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(by_id["github"]["detail"], "https://github.com")
         self.assertNotIn("subtitle", by_id["bank"])  # empty fields are omitted, not ""
         # The password was typed with rex.block.call, into the focused block, without Enter...
-        self.assertEqual(self.typed, [(FLAVOR, "input", {"block_id": "block:7", "parts": [{"text": "TOP-SECRET-pw"}]})])
+        self.assertEqual(self.typed, [(CREATOR, "input", {"block_id": "block:7", "parts": [{"text": "TOP-SECRET-pw"}]})])
         # ...and it appears nowhere a person could see it.
         self.assertNotIn("TOP-SECRET-pw", self.ui_and_logs())
         self.assertEqual(len(self.pick_calls), 1)  # no error row either
@@ -253,7 +254,7 @@ class LuaTests(unittest.TestCase):
         self.start_agent()
         self.pick_answer = lambda items: "srv"
         self.lua.globals().rex.actions["rexpass_type"].run(self.lua.table_from({}), self.lua.table_from({}))
-        self.assertEqual(self.typed, [(FLAVOR, "input", {"parts": [{"text": "pw1"}]})])  # Rex fills in the current block
+        self.assertEqual(self.typed, [(CREATOR, "input", {"parts": [{"text": "pw1"}]})])  # Rex fills in the current block
 
     def test_cancelled_pick_types_nothing(self):
         self.vault.put("srv", password="pw1")
@@ -272,7 +273,7 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(len(self.splits), 1)
         s = self.splits[0]
         self.assertEqual((s["session_id"], s["anchor_id"]), ("sess1", "block:7"))
-        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("horizontal", "after", 0.5))
+        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("vertical", "after", 0.75))
         self.assertIs(s["focus"], True)  # the new pane gets focus
         self.assertEqual(s["layout"], {"block": {
             "flavor": FLAVOR,
@@ -280,10 +281,10 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(len(self.pick_calls), 1)  # no error row
 
     def test_split_placement_is_configurable(self):
-        self.M.split = self.lua.table_from({"direction": "vertical", "side": "before", "ratio": 0.25})
+        self.M.split = self.lua.table_from({"direction": "horizontal", "side": "before", "ratio": 0.25})
         self.run_action("rexpass_unlock")
         s = self.splits[0]
-        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("vertical", "before", 0.25))
+        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("horizontal", "before", 0.25))
 
     def test_split_without_context_has_no_targets(self):
         self.lua.globals().rex.actions["rexpass_unlock"].run(self.lua.table_from({}), self.lua.table_from({}))
@@ -395,7 +396,8 @@ class LuaTests(unittest.TestCase):
         M = self.lua.execute(rexpass.lua_file().read_text())
         self.assertEqual(M.bin, os.environ["REXPASS_BIN"])
         self.assertEqual(M.flavor, FLAVOR)
-        self.assertEqual(M.split.direction, "horizontal")
+        self.assertEqual(M.split.direction, "vertical")
+        self.assertEqual(M.creator, CREATOR)
 
     # ---- failures are shown to the user instead of vanishing into the log
 

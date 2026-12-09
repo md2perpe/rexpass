@@ -21,7 +21,7 @@
 -- Unlock the vault once with `rexpass unlock`, or just run the "rexpass: unlock" action.
 --
 -- Where the unlock pane opens can be tuned the same way:
---       require("rexpass").split = { direction = "vertical", side = "after", ratio = 0.4 }
+--       require("rexpass").split = { direction = "horizontal", side = "after", ratio = 0.6 }
 --
 -- Secrets: the picker only sees entry names, usernames and URLs. When you choose an entry,
 -- this script fetches the username and password from the agent (`rexpass get --json`) and
@@ -36,10 +36,13 @@
 
 local M = {}
 M.bin = os.getenv("REXPASS_BIN")
--- The terminal block flavor, used to type into a pane and to open the unlock pane.
-M.flavor = "com.superlogical.terminal"
--- How the unlock pane is split off the current one (see rex.session.new_split).
-M.split = { direction = "horizontal", side = "after", ratio = 0.5 }
+-- The block creator that owns terminal blocks (first argument of rex.block.call, for typing).
+M.creator = "com.superlogical.terminal"
+-- The flavor of block to create for the unlock pane (rex.layout.block{ flavor = ... }).
+M.flavor = "com.superlogical.terminal.shell"
+-- How the unlock pane is split off the current one (see rex.session.new_split): "vertical" stacks
+-- it below ("horizontal" would put it beside), and `ratio` is the share kept by the old pane.
+M.split = { direction = "vertical", side = "after", ratio = 0.75 }
 
 local function file_exists(path)
   if not (io and io.open) then return false end
@@ -150,9 +153,9 @@ end
 local function open_unlock_pane(ctx)
   local split = M.split or {}
   local spec = {
-    direction = split.direction or "horizontal",
+    direction = split.direction or "vertical",
     side = split.side or "after",
-    ratio = split.ratio or 0.5,
+    ratio = split.ratio or 0.75,
     focus = true,
     layout = rex.layout.block({
       flavor = M.flavor,
@@ -245,7 +248,7 @@ local function type_entry(ctx, name, opts)
 
   local call = { parts = input_parts(cred, opts) }
   if ctx.block_id then call.block_id = ctx.block_id end
-  local ok, res, cerr = pcall(rex.block.call, M.flavor, "input", call)
+  local ok, res, cerr = pcall(rex.block.call, M.creator, "input", call)
   call, cred = nil, nil
   if not ok then
     show_problem("Could not type the password", scrub(res, secret), "rex.block.call input")

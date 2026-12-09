@@ -94,18 +94,18 @@ Listan visar bara namn, användarnamn och URL. Är valvet låst visar listan "Va
 öppnar en pane för huvudlösenordet.
 
 Allt görs med Rex Lua-API:t, inte med kommandot `rex`: unlock-panen öppnas med `rex.session.new_split`
-(med `focus = true`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "input", …)`.
+(med `focus = true`, blocktypen `com.superlogical.terminal.shell`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "input", …)`.
 
 **Avvägning:** när du väljer en post hämtar Lua användarnamn och lösenord från agenten
 (`rexpass get --json`) och skriver in dem. Lösenordet passerar alltså genom Lua-processen här, till skillnad
 från `rexpass type` (som pipar det direkt till `rex send`). Det loggas, visas eller sparas inte, och sparas
 inte längre än anropet; felmeddelanden rensas från det.
 
-Var unlock-panen hamnar ställer du in i `init.lua`; riktningen och förhållandet är inte närmare dokumenterade
+Standard är en pane under den nuvarande (`vertical`, `after`, gamla panen behåller 75 %). Var unlock-panen hamnar ställer du in i `init.lua`; riktningen och förhållandet är inte närmare dokumenterade
 i Rex, så pröva dig fram om den hamnar fel:
 
 ```lua
-require("rexpass").split = { direction = "vertical", side = "after", ratio = 0.4 }
+require("rexpass").split = { direction = "horizontal", side = "after", ratio = 0.6 }
 ```
 
 Fokus: Lua-API:t har ingen timer i config-actions, så den tidigare fördröjda omfokuseringen är borta. Om
