@@ -168,6 +168,24 @@ local function open_unlock_pane(ctx)
   local ok, res, err = pcall(rex.session.new_split, spec)
   if not ok then return false, tostring(res) end
   if res == nil then return false, tostring(err or "rex.session.new_split failed") end
+
+  -- `focus = true` above should already focus the new pane. Ask for it once more as the last step
+  -- of the action, in case something that happens while the palette closes moved focus away.
+  -- Best effort: failures are only logged.
+  local ids = type(res) == "table" and res.block_ids or nil
+  local id = type(ids) == "table" and ids[1] or nil
+  if id then
+    local fspec = { block_id = id }
+    if ctx.session_id then fspec.session_id = ctx.session_id end
+    local fok, fres, ferr = pcall(rex.session.focus_block, fspec)
+    if not fok then
+      rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(fres))
+    elseif fres == nil and ferr ~= nil then
+      rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(ferr))
+    end
+  else
+    rex.log("error", "rexpass: could not read the new pane's id, so it is not focused again")
+  end
   return true
 end
 

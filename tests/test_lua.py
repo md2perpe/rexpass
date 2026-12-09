@@ -62,6 +62,7 @@ class LuaTests(unittest.TestCase):
         self.logs = []
         self.splits = []  # arguments of rex.session.new_split
         self.typed = []  # (creator, method, params) of rex.block.call
+        self.focused = []  # arguments of rex.session.focus_block
         self.violations = []  # documented constraints that the script broke
         self.split_answer = lambda spec: self.lua.table_from({"block_ids": self.lua.table_from(["block:42"])})
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
@@ -117,6 +118,13 @@ class LuaTests(unittest.TestCase):
                 self.violations.append("anchor_id and window_id together")
             return self.split_answer(s)
 
+        def focus_block(spec):
+            s = self._to_py(spec)
+            self.focused.append(s)
+            if "block_id" not in s:
+                self.violations.append("focus_block needs block_id")
+            return self.lua.table_from({})
+
         def block_call(creator, method, params=None):
             p = self._to_py(params) if params else {}
             self.typed.append((creator, method, p))
@@ -139,8 +147,8 @@ class LuaTests(unittest.TestCase):
             self.logs.append(" ".join(str(x) for x in a))
 
         g = self.lua.globals()
-        g.py_exec, g.py_split, g.py_call, g.py_pick, g.py_decode, g.py_log = \
-            rex_exec, new_split, block_call, pick, decode, log
+        g.py_exec, g.py_split, g.py_call, g.py_pick, g.py_decode, g.py_log, g.py_focus = \
+            rex_exec, new_split, block_call, pick, decode, log, focus_block
         self.lua.execute("""
             rex = { actions = {}, ui = {}, json = {}, layout = {}, session = {}, block = {} }
             rex.action = function(d)
@@ -161,6 +169,7 @@ class LuaTests(unittest.TestCase):
             rex.log = py_log
             rex.layout.block = function(spec) return { block = spec } end
             rex.session.new_split = py_split
+            rex.session.focus_block = py_focus
             rex.block.call = py_call
         """)
         self.M = self.lua.execute(rexpass.lua_file().read_text())
@@ -279,6 +288,27 @@ class LuaTests(unittest.TestCase):
             "flavor": FLAVOR,
             "options": {"command": [os.environ["REXPASS_BIN"], "unlock", "--hold"]}}})
         self.assertEqual(len(self.pick_calls), 1)  # no error row
+
+    def test_new_pane_is_focused_again_as_the_last_step(self):
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.focused, [{"block_id": "block:42", "session_id": "sess1"}])
+
+    def test_focus_without_session_leaves_it_to_rex(self):
+        self.lua.globals().rex.actions["rexpass_unlock"].run(self.lua.table_from({}), self.lua.table_from({}))
+        self.assertEqual(self.focused, [{"block_id": "block:42"}])
+
+    def test_focus_failures_are_only_logged(self):
+        for broken in ('function() return nil, "no such block" end', 'function() error("boom") end'):
+            self.lua.execute("rex.session.focus_block = " + broken)
+            self.run_action("rexpass_unlock")
+        self.assertEqual(self.pick_calls, [])  # the pane did open, so nothing to complain about
+        self.assertEqual(len([l for l in self.logs if "could not focus" in l]), 2)
+
+    def test_split_without_block_ids_is_tolerated(self):
+        self.split_answer = lambda spec: self.lua.table_from({})
+        self.run_action("rexpass_unlock")
+        self.assertEqual((self.focused, self.pick_calls), ([], []))
+        self.assertTrue(any("not focused again" in l for l in self.logs))
 
     def test_split_placement_is_configurable(self):
         self.M.split = self.lua.table_from({"direction": "horizontal", "side": "before", "ratio": 0.25})

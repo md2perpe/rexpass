@@ -108,9 +108,14 @@ i Rex, så pröva dig fram om den hamnar fel:
 require("rexpass").split = { direction = "horizontal", side = "after", ratio = 0.6 }
 ```
 
-Fokus: Lua-API:t har ingen timer i config-actions, så den tidigare fördröjda omfokuseringen är borta. Om
-paletten som stängs ändå tar tillbaka fokus från unlock-panen får du klicka eller byta pane själv, eller
-säga till så tittar vi på en annan lösning.
+Fokus: unlock-panen öppnas med `focus = true`, och som sista steg i actionen anropas dessutom
+`rex.session.focus_block` på den nya panen. Rex dokumenterar inte vad paletten gör med fokus när den stängs,
+och config-actions har inga timers, så det går inte att fokusera "efter" paletten. Om panen ändå inte får
+fokus: bind en egen tangent till unlock-actionen, så öppnas ingen palett alls:
+
+```lua
+rex.bind("cmd+shift+u", "rexpass_unlock")
+```
 
 Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 mot en mock av Rex-API:t
 (`tests/test_lua.py`, kräver `lupa`), men **inte provad i en riktig Rex**.
