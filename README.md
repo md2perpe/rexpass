@@ -3,6 +3,34 @@
 Krypterad lösenordshanterare för terminalen, gjord för [Rex](https://www.superlogical.com/rex).
 Python 3.11+. Installeras som kommandot `rexpass`.
 
+## Kom igång
+
+1. Installera [Rex](https://www.superlogical.com/rex).
+2. Installera rexpass (Python 3.11+; repot är privat, så du behöver läsrätt på GitHub och en SSH-nyckel):
+   ```bash
+   pipx install git+ssh://git@github.com/md2perpe/rexpass.git
+   ```
+3. Skapa ett valv. Du får ange ett huvudlösenord, två gånger. Det går inte att återställa om du glömmer det.
+   ```bash
+   rexpass init
+   ```
+4. Kopiera Lua-filen till Rex konfigurationsmapp (`~/.config/rex`):
+   ```bash
+   rexpass lua --install
+   ```
+5. Läs in den i `~/.config/rex/init.lua`. Tangentbindningarna är valfria, alla actions finns i paletten ändå:
+   ```lua
+   require("rexpass")
+   rex.bind("cmd+shift+p", "rexpass_type")    -- välj tangenter själv
+   rex.bind("cmd+shift+l", "rexpass_login")
+   ```
+   Kör sedan `rex config check && rex config reload`.
+6. Lägg till din första post och lås upp. I kommandopaletten: `rexpass: add entry`, sedan `rexpass: type password`
+   (är valvet låst visas "Vault is locked: unlock…"). Eller i ett skal: `rexpass add NAMN`, `rexpass unlock`.
+
+Hittar Rex inte `rexpass` (vanligt med pyenv), ange sökvägen i `init.lua` före `require`-raden används:
+`require("rexpass").bin = "/full/sökväg/till/rexpass"`. Mer om varje del finns i avsnitten nedan.
+
 ## Installation
 
 ```bash
