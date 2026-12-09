@@ -536,6 +536,19 @@ def cmd_init(args):
 
 
 def cmd_add(args):
+    if not args.hold:
+        return _add(args)
+    try:
+        _add(args)
+    except (VaultError, EOFError) as e:
+        # Running in a pane that closes when the command exits: keep the message readable.
+        print(f"rexpass: {e if isinstance(e, VaultError) else NO_INPUT}", file=sys.stderr)
+        _hold("Press Enter to close…")
+        raise SystemExit(1) from None
+    _hold("Press Enter to close…")
+
+
+def _add(args):
     v = open_vault(args)
     if args.name in v.entries and not args.force:
         raise VaultError(f"'{args.name}' exists. Use --force to overwrite.")
@@ -766,6 +779,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("-l", "--length", type=int, default=24)
     a.add_argument("--no-symbols", action="store_true")
     a.add_argument("-f", "--force", action="store_true")
+    a.add_argument("--hold", action="store_true",
+                   help="for panes that close when the command exits: wait for Enter before closing")
     a.set_defaults(fn=cmd_add)
 
     g = sub.add_parser("get", help="copy a password (or print a field)")

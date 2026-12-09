@@ -59,6 +59,8 @@ class LuaTests(unittest.TestCase):
         self.exec_results = []  # (argv, result) of what Lua ran with rex.exec
         self.pick_calls = []
         self.pick_answer = lambda items: None
+        self.input_calls = []  # prompts of rex.ui.input
+        self.input_answers = []  # scripted replies; None = cancelled
         self.logs = []
         self.splits = []  # arguments of rex.session.new_split
         self.typed = []  # (creator, method, params) of rex.block.call
@@ -140,6 +142,11 @@ class LuaTests(unittest.TestCase):
             self.pick_calls.append(o)
             return self.pick_answer(o["items"])
 
+        def ui_input(opts):
+            self.input_calls.append(self._to_py(opts))
+            ans = self.input_answers.pop(0)
+            return (ans,) if ans is not None else (None, "cancelled")
+
         def decode(s):
             return self._to_lua(json.loads(s))
 
@@ -147,8 +154,8 @@ class LuaTests(unittest.TestCase):
             self.logs.append(" ".join(str(x) for x in a))
 
         g = self.lua.globals()
-        g.py_exec, g.py_split, g.py_call, g.py_pick, g.py_decode, g.py_log, g.py_focus = \
-            rex_exec, new_split, block_call, pick, decode, log, focus_block
+        g.py_exec, g.py_split, g.py_call, g.py_pick, g.py_decode, g.py_log, g.py_focus, g.py_input = \
+            rex_exec, new_split, block_call, pick, decode, log, focus_block, ui_input
         self.lua.execute("""
             rex = { actions = {}, ui = {}, json = {}, layout = {}, session = {}, block = {} }
             rex.action = function(d)
@@ -165,6 +172,7 @@ class LuaTests(unittest.TestCase):
             -- rex.exec.start is deliberately absent: nothing here needs a background process.
             rex.exec = setmetatable({}, { __call = function(_, argv, opts) return py_exec(argv, opts) end })
             rex.ui.pick = py_pick
+            rex.ui.input = py_input
             rex.json.decode = py_decode
             rex.log = py_log
             rex.layout.block = function(spec) return { block = spec } end
@@ -203,7 +211,7 @@ class LuaTests(unittest.TestCase):
     def test_all_actions_registered(self):
         names = set(self.lua.globals().rex.actions.keys())
         self.assertEqual(names, {"rexpass_type", "rexpass_type_enter", "rexpass_login",
-                                 "rexpass_unlock", "rexpass_lock"})
+                                 "rexpass_unlock", "rexpass_lock", "rexpass_add"})
 
     def test_type_password_end_to_end(self):
         self.vault.put("github", username="me", password="TOP-SECRET-pw", url="https://github.com")
@@ -309,6 +317,70 @@ class LuaTests(unittest.TestCase):
         self.run_action("rexpass_unlock")
         self.assertEqual((self.focused, self.pick_calls), ([], []))
         self.assertTrue(any("not focused again" in l for l in self.logs))
+
+    # ---- adding an entry: name/user/url in the palette, the password in a masked pane
+
+    def _pane_command(self):
+        return self.splits[-1]["layout"]["block"]["options"]["command"]
+
+    def test_add_entry_with_generated_password(self):
+        self.input_answers = ["  github-work ", "me@example.com", "https://github.com"]
+        self.pick_answer = lambda items: "__rexpass_generate"
+        self.run_action("rexpass_add")
+        self.assertEqual(len(self.input_calls), 3)
+        self.assertTrue(all("title" in c for c in self.input_calls))
+        self.assertEqual(self._pane_command(), [
+            os.environ["REXPASS_BIN"], "add", "--hold", "-u", "me@example.com",
+            "--url", "https://github.com", "-g", "--", "github-work"])
+        self.assertEqual(self.splits[-1]["focus"], True)
+        self.assertEqual(self.focused[-1]["block_id"], "block:42")
+
+    def test_add_entry_with_typed_password_has_no_generate_flag(self):
+        self.input_answers = ["site", "", ""]
+        self.pick_answer = lambda items: "__rexpass_type_it"
+        self.run_action("rexpass_add")
+        # empty optional fields are left out; the password is never asked in the palette
+        self.assertEqual(self._pane_command(), [os.environ["REXPASS_BIN"], "add", "--hold", "--", "site"])
+
+    def test_add_entry_keeps_odd_names_as_one_argument(self):
+        self.input_answers = ["--force; rm -rf", "", ""]
+        self.pick_answer = lambda items: "__rexpass_type_it"
+        self.run_action("rexpass_add")
+        self.assertEqual(self._pane_command()[-2:], ["--", "--force; rm -rf"])
+
+    def test_add_entry_cancel_at_any_step_opens_nothing(self):
+        for answers in ([None], ["a", None], ["a", "", None], ["a", "", ""]):  # the last: cancelled at the pick
+            self.input_calls.clear()
+            self.input_answers = list(answers)
+            self.run_action("rexpass_add")  # pick_answer -> nil
+        self.assertEqual(self.splits, [])
+        self.assertEqual(len(self.input_calls), 3)  # the last scenario asked everything
+
+    def test_add_entry_needs_a_name(self):
+        self.input_answers = [""]
+        self.run_action("rexpass_add")
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "An entry needs a name")
+        self.assertEqual(len(self.input_calls), 1)  # did not go on asking
+        self.assertEqual(self.splits, [])
+
+    def test_add_entry_pane_failure_is_shown(self):
+        self.input_answers = ["a", "", ""]
+        self.split_answer = lambda spec: (None, "no such session")
+        answers = iter(["__rexpass_generate", None])
+        self.pick_answer = lambda items: next(answers)
+        self.run_action("rexpass_add")
+        row = self.pick_calls[-1]["items"][0]
+        self.assertEqual(row["title"], "Could not open the add pane")
+        self.assertIn("no such session", row["subtitle"])
+
+    def test_add_entry_prompt_that_returns_nothing_without_reason_counts_as_empty(self):
+        self.lua.execute('''
+          local answers = { "a", false, false }
+          rex.ui.input = function() local v = table.remove(answers, 1); if v then return v end end
+        ''')
+        self.pick_answer = lambda items: "__rexpass_type_it"
+        self.run_action("rexpass_add")
+        self.assertEqual(self._pane_command()[-1], "a")
 
     def test_split_placement_is_configurable(self):
         self.M.split = self.lua.table_from({"direction": "horizontal", "side": "before", "ratio": 0.25})

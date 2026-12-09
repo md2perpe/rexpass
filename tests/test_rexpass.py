@@ -160,6 +160,30 @@ class CliTests(Base):
         self.assertEqual(self.run_cli(["get", "site", "--show"], "wrong"), 1)
         self.assertEqual(self.run_cli(["rm", "site", "-y"], "master-pass-123"), 0)
 
+    def test_add_hold_waits_for_enter_after_success_and_after_errors(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("builtins.input", return_value="") as waited:
+            self.assertEqual(self.run_cli(["add", "a", "-g", "--hold"], "m"), 0)
+            self.assertEqual(waited.call_count, 1)
+            with self.assertRaises(SystemExit) as cm:  # exists, no --force
+                self.run_cli(["add", "a", "-g", "--hold"], "m")
+            self.assertEqual(cm.exception.code, 1)
+            self.assertEqual(waited.call_count, 2)
+            with self.assertRaises(SystemExit):  # wrong master password
+                self.run_cli(["add", "b", "-g", "--hold"], "wrong")
+            self.assertEqual(waited.call_count, 3)
+
+    def test_add_without_hold_never_waits(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("builtins.input", side_effect=AssertionError("must not wait")):
+            self.assertEqual(self.run_cli(["add", "a", "-g"], "m"), 0)
+            self.assertEqual(self.run_cli(["add", "a", "-g"], "m"), 1)
+
+    def test_add_name_starting_with_dash_after_double_dash(self):
+        rexpass.Vault.create(self.path, "m")
+        self.assertEqual(self.run_cli(["add", "-g", "--", "-weird"], "m"), 0)
+        self.assertIn("-weird", rexpass.Vault.open(self.path, "m").entries)
+
     def test_init_mismatch(self):
         self.assertEqual(self.run_cli(["init"], "aaaaaaaaaaaaa", "bbbbbbbbbbbbb"), 1)
         self.assertFalse(self.path.exists())

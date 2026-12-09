@@ -147,10 +147,11 @@ local function describe_failure(r, err, stderr_only)
   return text:sub(1, 300)
 end
 
--- Open an unlock pane next to the current one. The pane runs `rexpass unlock --hold`, where the
--- master password is typed with a normal masked prompt; it closes when it finishes.
+-- Open a pane next to the current one running `command` (a list), and focus it. Used for
+-- everything that needs a masked prompt (master password, new entry password): those are typed
+-- in the pane, never in the palette. The pane closes when the command finishes.
 -- Returns true, or false and a description of what went wrong.
-local function open_unlock_pane(ctx)
+local function open_pane(ctx, command)
   local split = M.split or {}
   local spec = {
     direction = split.direction or "vertical",
@@ -159,7 +160,7 @@ local function open_unlock_pane(ctx)
     focus = true,
     layout = rex.layout.block({
       flavor = M.flavor,
-      options = { command = { bin(), "unlock", "--hold" } },
+      options = { command = command },
     }),
   }
   if ctx.session_id then spec.session_id = ctx.session_id end
@@ -179,9 +180,9 @@ local function open_unlock_pane(ctx)
     if ctx.session_id then fspec.session_id = ctx.session_id end
     local fok, fres, ferr = pcall(rex.session.focus_block, fspec)
     if not fok then
-      rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(fres))
+      rex.log("error", "rexpass: could not focus the new pane: " .. tostring(fres))
     elseif fres == nil and ferr ~= nil then
-      rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(ferr))
+      rex.log("error", "rexpass: could not focus the new pane: " .. tostring(ferr))
     end
   else
     rex.log("error", "rexpass: could not read the new pane's id, so it is not focused again")
@@ -190,7 +191,7 @@ local function open_unlock_pane(ctx)
 end
 
 local function unlock_with_feedback(ctx)
-  local ok, detail = open_unlock_pane(ctx)
+  local ok, detail = open_pane(ctx, { bin(), "unlock", "--hold" })
   if not ok then show_problem("Could not open the unlock pane", detail, "rex.session.new_split") end
 end
 
@@ -289,6 +290,54 @@ local function define(name, title, description, opts)
   })
 end
 
+-- Ask for one line in the palette. Returns the trimmed text ("" if left empty), or nil if the
+-- prompt was cancelled. Like rex.ui.pick this only works directly inside an action's run function.
+local function ask(title, placeholder)
+  local v, reason = rex.ui.input({ title = title, placeholder = placeholder })
+  if v == nil then
+    if reason ~= nil then return nil end
+    return ""
+  end
+  return (tostring(v):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+-- Add an entry: name, username and URL are asked in the palette; the password is typed (masked) in a
+-- pane running `rexpass add`, or generated. The master password is asked there too.
+local GENERATE = "__rexpass_generate"
+local TYPE_IT = "__rexpass_type_it"
+
+local function add_entry(ctx)
+  local title = "rexpass: add entry"
+  local name = ask(title .. " (1/3): name", "e.g. github-work")
+  if name == nil then return end
+  if name == "" then
+    show_problem("An entry needs a name", "Nothing was added.", nil)
+    return
+  end
+  local user = ask(title .. " (2/3): username (optional)", "username or email")
+  if user == nil then return end
+  local url = ask(title .. " (3/3): URL (optional)", "https://…")
+  if url == nil then return end
+  local how = rex.ui.pick({
+    title = title,
+    placeholder = "Password…",
+    items = {
+      { id = GENERATE, title = "Generate a random password", subtitle = "24 characters; fetch it later with the palette", icon = "gear" },
+      { id = TYPE_IT, title = "Type the password myself", subtitle = "Asked (masked) in a new pane", icon = "gear" },
+    },
+  })
+  if how ~= GENERATE and how ~= TYPE_IT then return end
+
+  local command = { bin(), "add", "--hold" }
+  if user ~= "" then command[#command + 1] = "-u"; command[#command + 1] = user end
+  if url ~= "" then command[#command + 1] = "--url"; command[#command + 1] = url end
+  if how == GENERATE then command[#command + 1] = "-g" end
+  command[#command + 1] = "--"  -- so that a name starting with "-" is still a name
+  command[#command + 1] = name
+  local ok, detail = open_pane(ctx, command)
+  if not ok then show_problem("Could not open the add pane", detail, "rex.session.new_split") end
+end
+
 define("rexpass_type", "rexpass: type password",
   "Pick an entry and type its password into the focused pane (no Enter).", {})
 define("rexpass_type_enter", "rexpass: type password + Enter",
@@ -302,6 +351,15 @@ rex.action({
   category = "rexpass",
   description = "Open a pane to unlock the vault (master password is asked in the pane).",
   run = function(ctx, args) unlock_with_feedback(ctx) end,
+})
+
+rex.action({
+  name = "rexpass_add",
+  title = "rexpass: add entry",
+  category = "rexpass",
+  description = "Add a password: asks for name, username and URL, then the password in a pane.",
+  keywords = "password secret new register save create",
+  run = function(ctx, args) add_entry(ctx) end,
 })
 
 rex.action({
