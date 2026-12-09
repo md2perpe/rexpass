@@ -332,23 +332,21 @@ local function ask(title, placeholder)
   return (tostring(v):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
--- Add an entry: name, username and URL are asked in the palette; the password is typed (masked) in a
+-- Add an entry: name and username are asked in the palette; the password is typed (masked) in a
 -- pane running `rexpass add`, or generated. The master password is asked there too.
 local GENERATE = "__rexpass_generate"
 local TYPE_IT = "__rexpass_type_it"
 
 local function add_entry(ctx)
   local title = "rexpass: add entry"
-  local name = ask(title .. " (1/3): name", "e.g. github-work")
+  local name = ask(title .. " (1/2): name", "e.g. github-work")
   if name == nil then return end
   if name == "" then
     show_problem("An entry needs a name", "Nothing was added.", nil)
     return
   end
-  local user = ask(title .. " (2/3): username (optional)", "username or email")
+  local user = ask(title .. " (2/2): username (optional)", "username or email")
   if user == nil then return end
-  local url = ask(title .. " (3/3): URL (optional)", "https://…")
-  if url == nil then return end
   local how = rex.ui.pick({
     title = title,
     placeholder = "Password…",
@@ -361,7 +359,6 @@ local function add_entry(ctx)
 
   local command = { bin(), "add", "--hold" }
   if user ~= "" then command[#command + 1] = "-u"; command[#command + 1] = user end
-  if url ~= "" then command[#command + 1] = "--url"; command[#command + 1] = url end
   if how == GENERATE then command[#command + 1] = "-g" end
   command[#command + 1] = "--"  -- so that a name starting with "-" is still a name
   command[#command + 1] = name
@@ -388,7 +385,7 @@ rex.action({
   name = "rexpass_add",
   title = "rexpass: add entry",
   category = "rexpass",
-  description = "Add a password: asks for name, username and URL, then the password in a pane.",
+  description = "Add a password: asks for name and username, then the password in a pane.",
   keywords = "password secret new register save create",
   run = function(ctx, args) add_entry(ctx) end,
 })

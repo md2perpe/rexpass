@@ -321,43 +321,43 @@ class LuaTests(unittest.TestCase):
         self.assertEqual((self.focused, self.pick_calls), ([], []))
         self.assertTrue(any("not focused again" in l for l in self.logs))
 
-    # ---- adding an entry: name/user/url in the palette, the password in a masked pane
+    # ---- adding an entry: name/user in the palette, the password in a masked pane
 
     def _pane_command(self):
         return self.splits[-1]["layout"]["block"]["options"]["command"]
 
     def test_add_entry_with_generated_password(self):
-        self.input_answers = ["  github-work ", "me@example.com", "https://github.com"]
+        self.input_answers = ["  github-work ", "me@example.com"]
         self.pick_answer = lambda items: "__rexpass_generate"
         self.run_action("rexpass_add")
-        self.assertEqual(len(self.input_calls), 3)
+        self.assertEqual(len(self.input_calls), 2)  # no URL question
         self.assertTrue(all("title" in c for c in self.input_calls))
         self.assertEqual(self._pane_command(), [
             os.environ["REXPASS_BIN"], "add", "--hold", "-u", "me@example.com",
-            "--url", "https://github.com", "-g", "--", "github-work"])
+            "-g", "--", "github-work"])
         self.assertEqual(self.splits[-1]["focus"], True)
         self.assertEqual(self.focused[-1]["block_id"], "block:42")
 
     def test_add_entry_with_typed_password_has_no_generate_flag(self):
-        self.input_answers = ["site", "", ""]
+        self.input_answers = ["site", ""]
         self.pick_answer = lambda items: "__rexpass_type_it"
         self.run_action("rexpass_add")
-        # empty optional fields are left out; the password is never asked in the palette
+        # an empty username is left out; the password is never asked in the palette
         self.assertEqual(self._pane_command(), [os.environ["REXPASS_BIN"], "add", "--hold", "--", "site"])
 
     def test_add_entry_keeps_odd_names_as_one_argument(self):
-        self.input_answers = ["--force; rm -rf", "", ""]
+        self.input_answers = ["--force; rm -rf", ""]
         self.pick_answer = lambda items: "__rexpass_type_it"
         self.run_action("rexpass_add")
         self.assertEqual(self._pane_command()[-2:], ["--", "--force; rm -rf"])
 
     def test_add_entry_cancel_at_any_step_opens_nothing(self):
-        for answers in ([None], ["a", None], ["a", "", None], ["a", "", ""]):  # the last: cancelled at the pick
+        for answers in ([None], ["a", None], ["a", ""]):  # the last: cancelled at the pick
             self.input_calls.clear()
             self.input_answers = list(answers)
             self.run_action("rexpass_add")  # pick_answer -> nil
         self.assertEqual(self.splits, [])
-        self.assertEqual(len(self.input_calls), 3)  # the last scenario asked everything
+        self.assertEqual(len(self.input_calls), 2)  # the last scenario asked everything
 
     def test_add_entry_needs_a_name(self):
         self.input_answers = [""]
@@ -367,7 +367,7 @@ class LuaTests(unittest.TestCase):
         self.assertEqual(self.splits, [])
 
     def test_add_entry_pane_failure_is_shown(self):
-        self.input_answers = ["a", "", ""]
+        self.input_answers = ["a", ""]
         self.split_answer = lambda spec: (None, "no such session")
         answers = iter(["__rexpass_generate", None])
         self.pick_answer = lambda items: next(answers)
@@ -378,7 +378,7 @@ class LuaTests(unittest.TestCase):
 
     def test_add_entry_prompt_that_returns_nothing_without_reason_counts_as_empty(self):
         self.lua.execute('''
-          local answers = { "a", false, false }
+          local answers = { "a", false }
           rex.ui.input = function() local v = table.remove(answers, 1); if v then return v end end
         ''')
         self.pick_answer = lambda items: "__rexpass_type_it"

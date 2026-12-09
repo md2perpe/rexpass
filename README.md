@@ -93,10 +93,10 @@ Därefter `rex config check` och `rex config reload`. Följande actions dyker up
 Listan visar bara namn, användarnamn och URL. Är valvet låst visar listan "Vault is locked: unlock…" som
 öppnar en pane för huvudlösenordet.
 
-`rexpass: add entry` registrerar ett nytt lösenord: namn, användarnamn och URL anges i paletten (`rex.ui.input`),
+`rexpass: add entry` registrerar ett nytt lösenord: namn och användarnamn (valfritt) anges i paletten (`rex.ui.input`),
 sedan väljer du att generera lösenordet eller skriva det själv. Själva lösenordet och huvudlösenordet frågas
 alltid (maskerat) i en ny pane som kör `rexpass add --hold`, aldrig i paletten. Panen väntar på Enter så att
-resultatet hinner läsas. Finns namnet redan får du ett felmeddelande; skriv över med `rexpass add -f` i skalet.
+resultatet hinner läsas. Finns namnet redan får du ett felmeddelande; skriv över med `rexpass add -f` i skalet. URL och anteckningar sätts med `rexpass add --url … --notes …` i skalet.
 Fältnamnen i `rex.ui.input` (`title`, `placeholder`) är gissade efter `rex.ui.pick`, så säg till om Rex klagar.
 
 Allt görs med Rex Lua-API:t, inte med kommandot `rex`: unlock-panen öppnas med `rex.session.new_split`
