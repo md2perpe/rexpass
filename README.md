@@ -6,9 +6,9 @@ Python 3.11+. Installeras som kommandot `rexpass`.
 ## Kom igång
 
 1. Installera [Rex](https://www.superlogical.com/rex).
-2. Installera rexpass (Python 3.11+; repot är privat, så du behöver läsrätt på GitHub och en SSH-nyckel):
+2. Installera rexpass (Python 3.11+), se [Installation](#installation):
    ```bash
-   pipx install git+ssh://git@github.com/md2perpe/rexpass.git
+   pipx install git+https://github.com/md2perpe/rexpass.git
    ```
 3. Skapa ett valv. Du får ange ett huvudlösenord, två gånger. Det går inte att återställa om du glömmer det.
    ```bash
@@ -34,10 +34,17 @@ Hittar Rex inte `rexpass` (vanligt med pyenv), ange sökvägen i `init.lua` för
 ## Installation
 
 ```bash
-pipx install git+ssh://git@github.com/md2perpe/rexpass.git   # rekommenderas: isolerad miljö
-# eller, från en utcheckad kopia:
+pipx install git+https://github.com/md2perpe/rexpass.git      # rekommenderas
+uv tool install git+https://github.com/md2perpe/rexpass.git   # samma sak med uv
+# eller, från en utcheckad kopia (helst i en virtuell miljö):
 pip install .
 ```
+
+`pipx` och `uv tool` lägger programmet i en egen isolerad miljö men gör kommandot `rexpass` tillgängligt för
+din användare (i `~/.local/bin`), så det är en installation på användarnivå som inte rör dina andra
+Python-paket. Se till att `~/.local/bin` finns i din `PATH` (`pipx ensurepath` fixar det). Vanlig `pip install`
+rekommenderas inte globalt: moderna Python-installationer vägrar (PEP 668), och med pyenv hamnar kommandot som
+en shim som är knuten till en Python-version.
 
 Paketet ligger inte på PyPI. `cryptography` installeras automatiskt. Kontrollera med `rexpass --version`.
 Rex-servern har ofta bara en minimal `PATH` (på macOS `/usr/bin:/bin:/usr/sbin:/sbin`), så `rexpass.lua`
