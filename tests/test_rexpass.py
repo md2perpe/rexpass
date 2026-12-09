@@ -173,6 +173,18 @@ class CliTests(Base):
                 self.run_cli(["add", "b", "-g", "--hold"], "wrong")
             self.assertEqual(waited.call_count, 3)
 
+    def test_add_typed_password_must_be_repeated(self):
+        rexpass.Vault.create(self.path, "m")
+        self.assertEqual(self.run_cli(["add", "a"], "m", "pw-one", "pw-two"), 1)  # mismatch
+        self.assertNotIn("a", rexpass.Vault.open(self.path, "m").entries)
+        self.assertEqual(self.run_cli(["add", "a"], "m", "pw-one", "pw-one"), 0)
+        self.assertEqual(rexpass.Vault.open(self.path, "m").entries["a"]["password"], "pw-one")
+        self.assertEqual(self.run_cli(["add", "b"], "m", "", ""), 1)  # empty is still refused
+
+    def test_add_generated_password_asks_nothing_more(self):
+        rexpass.Vault.create(self.path, "m")
+        self.assertEqual(self.run_cli(["add", "a", "-g"], "m"), 0)  # only the master password
+
     def test_add_without_hold_never_waits(self):
         rexpass.Vault.create(self.path, "m")
         with mock.patch("builtins.input", side_effect=AssertionError("must not wait")):

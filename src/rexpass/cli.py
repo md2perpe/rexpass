@@ -558,6 +558,8 @@ def _add(args):
         pw = getpass.getpass("Entry password: ")
         if not pw:
             raise VaultError("Empty password.")
+        if getpass.getpass("Repeat entry password: ") != pw:
+            raise VaultError("Passwords do not match. Nothing was saved.")
     v.put(args.name, username=args.user or "", password=pw, url=args.url or "", notes=args.notes or "")
     print(f"Saved '{args.name}'.")
     if args.generate:
