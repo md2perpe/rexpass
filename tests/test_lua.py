@@ -1,8 +1,10 @@
-"""Runs rex/rexpass.lua in a real Lua 5.1 against a mock of the documented Rex API.
+"""Runs rexpass/data/rexpass.lua in a real Lua 5.1 against a mock of the documented Rex API.
 
-Mocked: rex.action / rex.ui.pick / rex.json / rex.log (record + scripted answers).
+Mocked: rex.action / rex.ui.pick / rex.json / rex.log / rex.layout.block /
+        rex.session.new_split / rex.block.call (record + scripted answers; the mocks also
+        check the constraints the Rex docs give for their arguments).
 Real:   rex.exec runs real subprocesses: the real rexpass CLI, talking to a real
-        agent over a real socket. `rex` itself is a stub that logs argv + stdin.
+        agent over a real socket. There is no `rex` command at all: the script must not need it.
 """
 import json
 import os
@@ -23,18 +25,7 @@ from rexpass import cli as rexpass
 FAST = {"name": "scrypt", "n": 2**10, "r": 8, "p": 1}
 
 WRAPPER = '#!/bin/sh\nexec "{py}" -m rexpass "$@"\n'
-
-FAKE_REX = """#!/usr/bin/env python3
-import json, os, sys
-stdin = b"" if sys.stdin.isatty() else sys.stdin.buffer.read()
-with open(os.environ["FAKE_REX_LOG"], "a") as f:
-    f.write(json.dumps({"argv": sys.argv[1:], "stdin": stdin.decode()}) + "\\n")
-if os.environ.get("FAKE_REX_FAIL"):
-    sys.stderr.write(os.environ["FAKE_REX_FAIL"] + "\\n")
-    sys.exit(1)
-if sys.argv[1:2] == ["split"] and "--json" in sys.argv:
-    print(os.environ.get("FAKE_REX_OUT", '{"block_ids": ["block:42"], "window_id": "win:1"}'))
-"""
+FLAVOR = "com.superlogical.terminal"
 
 
 @unittest.skipIf(lua51 is None, "lupa not installed")
@@ -45,11 +36,8 @@ class LuaTests(unittest.TestCase):
         t = Path(self.tmp.name)
         self.vault_path = t / "vault.json"
         self.sock = t / "agent.sock"
-        self.log = t / "rex.log"
         bindir = t / "bin"
         bindir.mkdir()
-        (bindir / "rex").write_text(FAKE_REX)
-        (bindir / "rex").chmod(0o755)
         # REXPASS_BIN must be one executable path: a tiny wrapper around `python -m rexpass`.
         script = bindir / "rexpass"
         script.write_text(WRAPPER.format(py=sys.executable))
@@ -59,9 +47,6 @@ class LuaTests(unittest.TestCase):
             "REXPASS_SOCK": str(self.sock),
             "REXPASS_VAULT": str(self.vault_path),
             "REXPASS_BIN": str(script),
-            "REXPASS_REX": str(bindir / "rex"),
-            "FAKE_REX_LOG": str(self.log),
-            "PATH": f"{bindir}:{os.environ['PATH']}",
         }
         p = mock.patch.dict(os.environ, env)
         p.start()
@@ -70,13 +55,17 @@ class LuaTests(unittest.TestCase):
         k.start()
         self.addCleanup(k.stop)
         self.vault = rexpass.Vault.create(self.vault_path, "m")
-        self.exec_results = []  # what Lua saw from rex.exec
-        self.started, self.procs = [], []  # rex.exec.start calls and their processes
+        self.exec_results = []  # (argv, result) of what Lua ran with rex.exec
         self.pick_calls = []
         self.pick_answer = lambda items: None
         self.logs = []
+        self.splits = []  # arguments of rex.session.new_split
+        self.typed = []  # (creator, method, params) of rex.block.call
+        self.violations = []  # documented constraints that the script broke
+        self.split_answer = lambda spec: self.lua.table_from({"block_ids": self.lua.table_from(["block:42"])})
         self.lua = lua51.LuaRuntime(unpack_returned_tuples=True)
         self._install_mock_rex()
+        self.addCleanup(lambda: self.assertEqual(self.violations, []))
 
     # ---- helpers
     def _to_lua(self, v):
@@ -110,15 +99,31 @@ class LuaTests(unittest.TestCase):
             self.exec_results.append((argv, res))
             return self.lua.table_from(res)
 
-        def rex_exec_start(argv, opts=None):
-            argv = [str(a) for a in self._to_py(argv)]
-            o = self._to_py(opts) if opts else {}
-            # Real Rex stops non-detached commands when the action returns; require detach like the docs.
-            assert o.get("detach") is True, "rex.exec.start without detach=true would be killed"
-            env = {**os.environ, **{k: str(v) for k, v in (o.get("env") or {}).items()}}
-            self.started.append((argv, o))
-            self.procs.append(subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
-                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+        def new_split(spec):
+            s = self._to_py(spec)
+            self.splits.append(s)
+            # constraints from the rex.session.new_split docs
+            if s.get("direction") not in ("horizontal", "vertical"):
+                self.violations.append(f"bad direction {s.get('direction')!r}")
+            if s.get("side") not in ("before", "after"):
+                self.violations.append(f"bad side {s.get('side')!r}")
+            ratio = s.get("ratio")
+            if not (isinstance(ratio, (int, float)) and 0 < ratio < 1):
+                self.violations.append(f"bad ratio {ratio!r}")
+            if not isinstance(s.get("layout"), dict):
+                self.violations.append("layout is required")
+            if "anchor_id" in s and "window_id" in s:
+                self.violations.append("anchor_id and window_id together")
+            return self.split_answer(s)
+
+        def block_call(creator, method, params=None):
+            p = self._to_py(params) if params else {}
+            self.typed.append((creator, method, p))
+            if (creator, method) != (FLAVOR, "input"):
+                self.violations.append(f"unexpected call {creator}.{method}")
+            for part in p.get("parts", []):
+                if len([k for k in ("text", "paste", "key") if k in part]) != 1 or set(part) - {"text", "paste", "key"}:
+                    self.violations.append(f"bad input part {part!r}")
             return self.lua.table_from({})
 
         def pick(opts):
@@ -133,9 +138,10 @@ class LuaTests(unittest.TestCase):
             self.logs.append(" ".join(str(x) for x in a))
 
         g = self.lua.globals()
-        g.py_exec, g.py_start, g.py_pick, g.py_decode, g.py_log = rex_exec, rex_exec_start, pick, decode, log
+        g.py_exec, g.py_split, g.py_call, g.py_pick, g.py_decode, g.py_log = \
+            rex_exec, new_split, block_call, pick, decode, log
         self.lua.execute("""
-            rex = { actions = {}, ui = {}, json = {} }
+            rex = { actions = {}, ui = {}, json = {}, layout = {}, session = {}, block = {} }
             rex.action = function(d)
               assert(type(d.name) == "string" and d.name:match("^[a-z0-9_]+$"), "bad action name")
               assert(type(d.title) == "string", "title required")
@@ -147,28 +153,20 @@ class LuaTests(unittest.TestCase):
               end
               rex.actions[d.name] = d
             end
-            rex.exec = setmetatable({ start = py_start }, { __call = function(_, argv, opts) return py_exec(argv, opts) end })
+            -- rex.exec.start is deliberately absent: nothing here needs a background process.
+            rex.exec = setmetatable({}, { __call = function(_, argv, opts) return py_exec(argv, opts) end })
             rex.ui.pick = py_pick
             rex.json.decode = py_decode
             rex.log = py_log
+            rex.layout.block = function(spec) return { block = spec } end
+            rex.session.new_split = py_split
+            rex.block.call = py_call
         """)
         self.M = self.lua.execute(rexpass.lua_file().read_text())
 
     def run_action(self, name, **ctx):
         ctx = {"block_id": "block:7", "session_id": "sess1", **ctx}
         self.lua.globals().rex.actions[name].run(self.lua.table_from(ctx), self.lua.table_from({}))
-        self.wait_background()
-
-    def wait_background(self):
-        """Let detached commands (the delayed focus) finish before looking at what rex was asked to do."""
-        for p in self.procs:
-            p.wait(10)
-        self.procs.clear()
-
-    def rex_calls(self):
-        if not self.log.exists():
-            return []
-        return [json.loads(l) for l in self.log.read_text().splitlines()]
 
     def start_agent(self):
         server = rexpass.AgentServer(rexpass.Vault.open(self.vault_path, "m"), self.sock, 0)
@@ -176,6 +174,20 @@ class LuaTests(unittest.TestCase):
         t.start()
         self.addCleanup(t.join, 5)
         self.addCleanup(lambda: rexpass.agent_alive() and rexpass.agent_request("lock"))
+
+    def stop_agent(self):
+        rexpass.agent_request("lock")
+        for _ in range(50):
+            if not rexpass.agent_alive():
+                return
+            threading.Event().wait(0.1)
+        self.fail("agent did not stop")
+
+    def typed_parts(self):
+        return [p["parts"] for _, _, p in self.typed]
+
+    def ui_and_logs(self):
+        return json.dumps([self.pick_calls, self.logs])
 
     # ---- tests
     def test_all_actions_registered(self):
@@ -190,17 +202,25 @@ class LuaTests(unittest.TestCase):
         self.pick_answer = lambda items: "github"
         self.run_action("rexpass_type")
 
-        items = self.pick_calls[0]["items"]
-        by_id = {i["id"]: i for i in items}
+        by_id = {i["id"]: i for i in self.pick_calls[0]["items"]}
         self.assertEqual(set(by_id), {"github", "bank"})
         self.assertEqual(by_id["github"]["subtitle"], "me")
         self.assertEqual(by_id["github"]["detail"], "https://github.com")
         self.assertNotIn("subtitle", by_id["bank"])  # empty fields are omitted, not ""
-        # The password was delivered to rex over stdin, to the focused block, without Enter...
-        self.assertEqual(self.rex_calls(), [{"argv": ["send", "-b", "block:7"], "stdin": "TOP-SECRET-pw"}])
-        # ...and Lua never saw it, in the picker, in exec results, or in logs.
-        blob = json.dumps([self.pick_calls, self.exec_results, self.logs])
-        self.assertNotIn("TOP-SECRET-pw", blob)
+        # The password was typed with rex.block.call, into the focused block, without Enter...
+        self.assertEqual(self.typed, [(FLAVOR, "input", {"block_id": "block:7", "parts": [{"text": "TOP-SECRET-pw"}]})])
+        # ...and it appears nowhere a person could see it.
+        self.assertNotIn("TOP-SECRET-pw", self.ui_and_logs())
+        self.assertEqual(len(self.pick_calls), 1)  # no error row either
+
+    def test_only_rexpass_is_ever_executed(self):
+        self.vault.put("srv", username="root", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.run_action("rexpass_login")
+        self.assertEqual({argv[0] for argv, _ in self.exec_results}, {os.environ["REXPASS_BIN"]})
+        self.assertEqual([argv[1:3] for argv, _ in self.exec_results],
+                         [["--agent-only", "ls"], ["--agent-only", "get"]])
 
     def test_type_enter_and_login_variants(self):
         self.vault.put("srv", username="root", password="pw1")
@@ -208,20 +228,39 @@ class LuaTests(unittest.TestCase):
         self.pick_answer = lambda items: "srv"
         self.run_action("rexpass_type_enter")
         self.run_action("rexpass_login")
-        self.assertEqual([c["stdin"] for c in self.rex_calls()], ["pw1\n", "root\t", "pw1\n"])
+        self.assertEqual(self.typed_parts(), [
+            [{"text": "pw1"}, {"key": "enter"}],
+            [{"text": "root"}, {"key": "tab"}, {"text": "pw1"}, {"key": "enter"}],
+        ])
+
+    def test_login_without_username_skips_the_empty_text(self):
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.run_action("rexpass_login")
+        self.assertEqual(self.typed_parts(), [[{"key": "tab"}, {"text": "pw1"}, {"key": "enter"}]])
+
+    def test_special_characters_pass_through_unchanged(self):
+        pw = 'p"a\\s s\'$`\n\t€ü'
+        self.vault.put("odd", password=pw)
+        self.start_agent()
+        self.pick_answer = lambda items: "odd"
+        self.run_action("rexpass_type")
+        self.assertEqual(self.typed_parts(), [[{"text": pw}]])
 
     def test_no_block_id_omits_target(self):
         self.vault.put("srv", password="pw1")
         self.start_agent()
         self.pick_answer = lambda items: "srv"
         self.lua.globals().rex.actions["rexpass_type"].run(self.lua.table_from({}), self.lua.table_from({}))
-        self.assertEqual(self.rex_calls()[0]["argv"], ["send"])
+        self.assertEqual(self.typed, [(FLAVOR, "input", {"parts": [{"text": "pw1"}]})])  # Rex fills in the current block
 
     def test_cancelled_pick_types_nothing(self):
         self.vault.put("srv", password="pw1")
         self.start_agent()
         self.run_action("rexpass_type")  # pick_answer -> nil
-        self.assertEqual(self.rex_calls(), [])
+        self.assertEqual(self.typed, [])
+        self.assertEqual([argv[2] for argv, _ in self.exec_results], ["ls"])  # no `get`: the secret is never fetched
 
     def test_locked_offers_unlock_and_opens_pane(self):
         self.vault.put("srv", password="pw1")  # no agent running
@@ -230,25 +269,38 @@ class LuaTests(unittest.TestCase):
         items = self.pick_calls[0]["items"]
         self.assertEqual(len(items), 1)
         self.assertIn("locked", items[0]["title"].lower())
-        calls = self.rex_calls()
-        self.assertEqual(len(calls), 2)  # the split, then the delayed focus
-        argv = calls[0]["argv"]
-        self.assertEqual(argv[:3], ["split", "-s", "sess1"])
-        self.assertIn("--json", argv)
-        self.assertIn("--split=below", argv)
-        self.assertEqual(argv[-3:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
-        self.assertEqual(argv[argv.index("--") + 1:], [os.environ["REXPASS_BIN"], "unlock", "--hold"])
+        self.assertEqual(len(self.splits), 1)
+        s = self.splits[0]
+        self.assertEqual((s["session_id"], s["anchor_id"]), ("sess1", "block:7"))
+        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("horizontal", "after", 0.5))
+        self.assertIs(s["focus"], True)  # the new pane gets focus
+        self.assertEqual(s["layout"], {"block": {
+            "flavor": FLAVOR,
+            "options": {"command": [os.environ["REXPASS_BIN"], "unlock", "--hold"]}}})
+        self.assertEqual(len(self.pick_calls), 1)  # no error row
+
+    def test_split_placement_is_configurable(self):
+        self.M.split = self.lua.table_from({"direction": "vertical", "side": "before", "ratio": 0.25})
+        self.run_action("rexpass_unlock")
+        s = self.splits[0]
+        self.assertEqual((s["direction"], s["side"], s["ratio"]), ("vertical", "before", 0.25))
+
+    def test_split_without_context_has_no_targets(self):
+        self.lua.globals().rex.actions["rexpass_unlock"].run(self.lua.table_from({}), self.lua.table_from({}))
+        s = self.splits[0]
+        self.assertNotIn("session_id", s)
+        self.assertNotIn("anchor_id", s)
 
     def test_locked_and_user_dismisses(self):
         self.run_action("rexpass_type")
-        self.assertEqual(self.rex_calls(), [])
+        self.assertEqual(self.splits, [])
 
     def test_empty_vault_message(self):
         self.start_agent()
         self.pick_answer = lambda items: items[0]["id"]
         self.run_action("rexpass_type")
         self.assertIn("empty", self.pick_calls[0]["items"][0]["title"].lower())
-        self.assertEqual(self.rex_calls(), [])  # picking the info row does nothing
+        self.assertEqual((self.typed, self.splits), ([], []))  # picking the info row does nothing
 
     def test_missing_vault_is_not_reported_as_locked(self):
         self.vault_path.unlink()  # `rexpass init` was never run
@@ -257,11 +309,12 @@ class LuaTests(unittest.TestCase):
         row = self.pick_calls[0]["items"][0]
         self.assertEqual(row["title"], "rexpass failed")
         self.assertIn("rexpass init", row["subtitle"])
-        self.assertEqual(self.rex_calls(), [])  # and no pointless unlock pane
+        self.assertEqual(self.splits, [])  # and no pointless unlock pane
 
     def test_unlock_action(self):
         self.run_action("rexpass_unlock")
-        self.assertEqual(self.rex_calls()[0]["argv"][:3], ["split", "-s", "sess1"])
+        self.assertEqual(len(self.splits), 1)
+        self.assertEqual(self.pick_calls, [])
 
     def test_lock_action_stops_agent(self):
         self.start_agent()
@@ -273,66 +326,53 @@ class LuaTests(unittest.TestCase):
             threading.Event().wait(0.1)
         self.assertFalse(rexpass.agent_alive())
 
-    # ---- finding rexpass and rex when PATH is minimal (a Rex server started from the desktop)
+    # ---- finding rexpass when PATH is minimal (a Rex server started from the desktop)
 
-    def _minimal_world(self, *, rexpass_in=None, rex_in=None, shell=None):
-        """HOME with the programs in `rexpass_in`/`rex_in`, PATH reduced to /usr/bin:/bin, no overrides."""
+    def _minimal_world(self, *, rexpass_in=None, shell=None):
+        """HOME with rexpass in `rexpass_in`, PATH reduced to /usr/bin:/bin, no overrides."""
         home = Path(self.tmp.name) / "home"
         home.mkdir(exist_ok=True)
-        for folder, name, text in ((rexpass_in, "rexpass", WRAPPER.format(py=sys.executable)),
-                                   (rex_in, "rex", FAKE_REX)):
-            if folder:
-                folder = Path(folder)
-                folder.mkdir(parents=True, exist_ok=True)
-                (folder / name).write_text(text)
-                (folder / name).chmod(0o755)
+        if rexpass_in:
+            folder = Path(rexpass_in)
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "rexpass").write_text(WRAPPER.format(py=sys.executable))
+            (folder / "rexpass").chmod(0o755)
         env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "SHELL": shell or "/bin/false"}
         p = mock.patch.dict(os.environ, env)
         p.start()
         self.addCleanup(p.stop)
         os.environ.pop("REXPASS_BIN", None)
-        os.environ.pop("REXPASS_REX", None)
         self.vault.put("srv", username="root", password="pw-minimal")
         self.start_agent()
         self.pick_answer = lambda items: "srv"
         return home, self.lua.execute(rexpass.lua_file().read_text())  # fresh module, fresh cache
 
-    def test_finds_programs_in_local_bin_with_minimal_path(self):
+    def test_finds_rexpass_in_local_bin_with_minimal_path(self):
         home = Path(self.tmp.name) / "home"
-        self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=home / ".local" / "bin")
+        self._minimal_world(rexpass_in=home / ".local" / "bin")
         self.run_action("rexpass_type")
-        # rexpass was found in ~/.local/bin, and its own `rex send` was found via the PATH Lua passed on
-        self.assertEqual(self.rex_calls(), [{"argv": ["send", "-b", "block:7"], "stdin": "pw-minimal"}])
+        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
 
-    def test_finds_homebrew_style_folder_for_rex(self):
-        home = Path(self.tmp.name) / "home"
-        other = Path(self.tmp.name) / "elsewhere"  # not a well-known folder: pinned via module setting
-        _, M = self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=other)
-        M.rex = str(other / "rex")
-        self.run_action("rexpass_type")
-        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
-
-    def test_module_settings_override_discovery(self):
+    def test_module_setting_overrides_discovery(self):
         odd = Path(self.tmp.name) / "odd"
-        _, M = self._minimal_world(rexpass_in=odd, rex_in=odd)
-        M.bin, M.rex = str(odd / "rexpass"), str(odd / "rex")
+        _, M = self._minimal_world(rexpass_in=odd)
+        M.bin = str(odd / "rexpass")
         self.run_action("rexpass_type")
-        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
+        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
 
     def test_falls_back_to_login_shell_lookup(self):
         odd = Path(self.tmp.name) / "somewhere" / "deep"
         fake_shell = Path(self.tmp.name) / "fakeshell"
         fake_shell.write_text(
             "#!/bin/sh\n"
-            f'[ "$1" = "-lic" ] || exit 2\n'
-            f'case "$2" in\n'
+            '[ "$1" = "-lic" ] || exit 2\n'
+            'case "$2" in\n'
             f'  "command -v rexpass") echo "{odd}/rexpass";;\n'
-            f'  "command -v rex") echo "{odd}/rex";;\n'
-            f'esac\n')
+            'esac\n')
         fake_shell.chmod(0o755)
-        self._minimal_world(rexpass_in=odd, rex_in=odd, shell=str(fake_shell))
+        self._minimal_world(rexpass_in=odd, shell=str(fake_shell))
         self.run_action("rexpass_type")
-        self.assertEqual(self.rex_calls()[0]["stdin"], "pw-minimal")
+        self.assertEqual(self.typed_parts(), [[{"text": "pw-minimal"}]])
 
     def test_not_found_anywhere_reports_what_was_tried(self):
         self._minimal_world()  # nothing installed, login shell finds nothing
@@ -340,108 +380,147 @@ class LuaTests(unittest.TestCase):
         item = self.pick_calls[0]["items"][0]
         self.assertIn("Cannot run rexpass", item["title"])
         self.assertIn("tried: rexpass", item["subtitle"])
-        self.assertEqual(self.rex_calls(), [])
+        self.assertEqual(self.typed, [])
 
-    def test_unlock_pane_uses_discovered_rex_and_rexpass(self):
+    def test_unlock_pane_uses_discovered_rexpass(self):
         home = Path(self.tmp.name) / "home"
-        self._minimal_world(rexpass_in=home / ".local" / "bin", rex_in=home / ".local" / "bin")
-        self.lua.globals().rex.exec  # (mock already installed)
-        # no agent -> locked -> picking the row opens the pane
-        rexpass.agent_request("lock")
-        for _ in range(50):
-            if not rexpass.agent_alive():
-                break
-            threading.Event().wait(0.1)
+        self._minimal_world(rexpass_in=home / ".local" / "bin")
+        self.stop_agent()  # locked -> picking the row opens the pane
         self.pick_answer = lambda items: items[0]["id"]
         self.run_action("rexpass_type")
-        argv = self.rex_calls()[0]["argv"]
-        self.assertEqual(argv[:3], ["split", "-s", "sess1"])
-        self.assertEqual(argv[-3:], [str(home / ".local" / "bin" / "rexpass"), "unlock", "--hold"])
+        cmd = self.splits[0]["layout"]["block"]["options"]["command"]
+        self.assertEqual(cmd, [str(home / ".local" / "bin" / "rexpass"), "unlock", "--hold"])
 
     def test_module_exposes_settings(self):
         M = self.lua.execute(rexpass.lua_file().read_text())
         self.assertEqual(M.bin, os.environ["REXPASS_BIN"])
-        self.assertEqual(M.rex, os.environ["REXPASS_REX"])
+        self.assertEqual(M.flavor, FLAVOR)
+        self.assertEqual(M.split.direction, "horizontal")
 
     # ---- failures are shown to the user instead of vanishing into the log
 
+    def _locked_and_pick_unlock(self):
+        self.pick_answer = lambda items: items[0]["id"]  # locked -> pick the unlock row
+
     def test_failing_split_is_shown(self):
-        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "error: no such session"}):
-            self.pick_answer = lambda items: items[0]["id"]  # locked -> pick the unlock row
-            self.run_action("rexpass_type")
+        self.split_answer = lambda spec: (None, "no such session")
+        self._locked_and_pick_unlock()
+        self.run_action("rexpass_type")
         self.assertEqual(len(self.pick_calls), 2)
         row = self.pick_calls[1]["items"][0]
         self.assertEqual(row["title"], "Could not open the unlock pane")
         self.assertIn("no such session", row["subtitle"])
-        self.assertIn("split", row["detail"])  # the command that was tried
         self.assertTrue(any("unlock pane" in l for l in self.logs))
 
-    def test_unlock_action_shows_failure(self):
-        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "boom"}):
-            self.run_action("rexpass_unlock")
-        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "Could not open the unlock pane")
-
-    def test_rex_not_runnable_is_shown(self):
-        with mock.patch.dict(os.environ, {"REXPASS_REX": "/nonexistent/rex"}):
-            self.lua.execute(rexpass.lua_file().read_text())
-            self.run_action("rexpass_unlock")
+    def test_raising_split_is_shown(self):
+        self.lua.execute('rex.session.new_split = function() error("layout is invalid") end')
+        self.run_action("rexpass_unlock")
         row = self.pick_calls[0]["items"][0]
         self.assertEqual(row["title"], "Could not open the unlock pane")
-        self.assertIn("/nonexistent/rex", row["detail"])
+        self.assertIn("layout is invalid", row["subtitle"])
+
+    def test_unlock_action_shows_failure(self):
+        self.split_answer = lambda spec: (None, "boom")
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "Could not open the unlock pane")
+
+    def test_split_returning_nothing_is_an_error_not_a_crash(self):
+        self.lua.execute("rex.session.new_split = function() end")
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.pick_calls[0]["items"][0]["title"], "Could not open the unlock pane")
 
     def test_failing_type_is_shown_without_the_password(self):
         self.vault.put("srv", password="SECRET-NOT-IN-UI")
         self.start_agent()
         self.pick_answer = lambda items: "srv"
-        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "rex: connection refused"}):
-            self.run_action("rexpass_type")
+        self.lua.execute('rex.block.call = function() return nil, "pane is gone" end')
+        self.run_action("rexpass_type")
         self.assertEqual(len(self.pick_calls), 2)
         row = self.pick_calls[1]["items"][0]
         self.assertEqual(row["title"], "Could not type the password")
-        self.assertIn("connection refused", row["subtitle"])
-        self.assertNotIn("SECRET-NOT-IN-UI", json.dumps([self.pick_calls, self.logs]))
+        self.assertIn("pane is gone", row["subtitle"])
+        self.assertNotIn("SECRET-NOT-IN-UI", self.ui_and_logs())
 
-    # ---- the unlock pane gets focus even though closing the palette may hand focus back
-
-    def test_unlock_pane_is_focused_after_the_palette_closes(self):
-        self.run_action("rexpass_unlock")
-        calls = self.rex_calls()
-        self.assertEqual(calls[0]["argv"][:2], ["split", "-s"])
-        self.assertEqual(calls[1]["argv"], ["block", "focus", "-s", "sess1", "block:42"])
-        argv, opts = self.started[0]
-        self.assertTrue(opts["detach"])  # outlives the action
-        self.assertEqual(argv[:3], ["/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"'])
-        self.assertEqual(argv[4], "0.4")  # waits for the palette to close first
-
-    def test_focus_delay_is_configurable(self):
-        self.M.focus_delay = 0.01
-        self.run_action("rexpass_unlock")
-        self.assertEqual(self.started[0][0][4], "0.01")
-
-    def test_unreadable_split_output_means_no_refocus_but_no_error_row(self):
-        with mock.patch.dict(os.environ, {"FAKE_REX_OUT": "not json"}):
-            self.run_action("rexpass_unlock")
-        self.assertEqual([c["argv"][0] for c in self.rex_calls()], ["split"])  # no focus call
-        self.assertEqual(self.pick_calls, [])  # the pane did open, so nothing to complain about
-        self.assertTrue(any("not focused again" in l for l in self.logs))
-
-    def test_missing_exec_start_is_tolerated(self):
+    def test_error_text_that_echoes_the_password_is_scrubbed(self):
+        self.vault.put("srv", password="SECRET-NOT-IN-UI")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
         self.lua.execute('''
-          rex.exec = function() return { ok = true, code = 0, stdout = '{"block_ids":["b1"]}', stderr = "" } end
+          rex.block.call = function(c, m, p)
+            error("invalid input " .. p.parts[1].text .. " (and again " .. p.parts[1].text .. ")")
+          end
         ''')
-        self.run_action("rexpass_unlock")
-        self.assertEqual(self.pick_calls, [])
-        self.assertTrue(any("could not focus" in l for l in self.logs))
+        self.run_action("rexpass_type")
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not type the password")
+        self.assertIn("invalid input ***", row["subtitle"])
+        self.assertNotIn("SECRET-NOT-IN-UI", self.ui_and_logs())
 
-    def test_failed_split_does_not_try_to_focus(self):
-        with mock.patch.dict(os.environ, {"FAKE_REX_FAIL": "boom"}):
-            self.run_action("rexpass_unlock")
-        self.assertEqual(self.started, [])
+    def test_block_call_returning_nothing_means_success(self):
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.lua.execute("rex.block.call = function() end")
+        self.run_action("rexpass_type")
+        self.assertEqual(len(self.pick_calls), 1)  # no error row
+
+    def test_get_failing_after_listing_is_shown(self):
+        """The agent can lock or die between the list and the get."""
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+
+        def answer(items):
+            if rexpass.agent_alive():  # the second pick is the error row
+                self.stop_agent()
+            return "srv"
+        self.pick_answer = answer
+        self.run_action("rexpass_type")
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not get the password")
+        self.assertEqual(self.typed, [])
+
+    def test_get_output_is_never_shown_even_if_the_command_fails(self):
+        self.vault.put("srv", password="SECRET-NOT-IN-UI")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.lua.execute('''
+          local real = rex.exec
+          rex.exec = function(argv, opts)
+            if argv[3] == "get" then
+              return { ok = false, code = 1, stdout = '{"password": "SECRET-NOT-IN-UI"}', stderr = "" }
+            end
+            return real(argv, opts)
+          end
+        ''')
+        self.run_action("rexpass_type")
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual((row["title"], row["subtitle"]), ("Could not get the password", "exit code 1"))
+        self.assertNotIn("SECRET-NOT-IN-UI", self.ui_and_logs())
+
+    def test_garbage_from_get_is_reported(self):
+        self.vault.put("srv", password="pw1")
+        self.start_agent()
+        self.pick_answer = lambda items: "srv"
+        self.lua.execute('''
+          local real = rex.exec
+          rex.exec = function(argv, opts)
+            if argv[3] == "get" then return { ok = true, code = 0, stdout = "not json", stderr = "" } end
+            return real(argv, opts)
+          end
+          rex.json.decode = function(s)
+            if s == "not json" then error("bad json") end
+            return py_decode(s)
+          end
+        ''')
+        self.run_action("rexpass_type")
+        row = self.pick_calls[1]["items"][0]
+        self.assertEqual(row["title"], "Could not get the password")
+        self.assertEqual(self.typed, [])
 
     def test_rexpass_binary_missing_is_reported_not_crashed(self):
         with mock.patch.dict(os.environ, {"REXPASS_BIN": "/nonexistent/rexpass"}):
             self.lua.execute(rexpass.lua_file().read_text())  # re-read BIN
-            # rex.exec of a missing binary: our mock raises, so emulate real rex.exec's `nil, err`.
+            # rex.exec of a missing binary: real Rex returns `nil, err`.
             self.lua.execute('rex.exec = function() return nil, "no such file" end')
             self.run_action("rexpass_type")
         self.assertIn("Cannot run rexpass", self.pick_calls[0]["items"][0]["title"])

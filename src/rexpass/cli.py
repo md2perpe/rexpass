@@ -552,7 +552,10 @@ def cmd_add(args):
 
 
 def cmd_get(args):
-    _, e = load_entry(args, args.name)
+    name, e = load_entry(args, args.name)
+    if args.json:  # for scripts (the Rex Lua integration): name, username and password
+        print(json.dumps({"name": name, "username": e["username"], "password": e["password"]}))
+        return
     if args.field != "password":
         value = e.get(args.field, "")
         print(value)
@@ -769,6 +772,7 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("name")
     g.add_argument("--field", choices=["password", "username", "url", "notes"], default="password")
     g.add_argument("--show", action="store_true", help="print the password instead of copying")
+    g.add_argument("--json", action="store_true", help="print name, username and password as JSON (for scripts)")
     g.add_argument("--clear", type=int, default=CLIP_SECONDS, help="seconds before clipboard clears (0 = never)")
     g.set_defaults(fn=cmd_get)
 

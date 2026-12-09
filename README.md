@@ -13,18 +13,16 @@ pip install .
 
 Paketet ligger inte på PyPI. `cryptography` installeras automatiskt. Kontrollera med `rexpass --version`.
 Rex-servern har ofta bara en minimal `PATH` (på macOS `/usr/bin:/bin:/usr/sbin:/sbin`), så `rexpass.lua`
-letar själv efter `rexpass` och `rex`: först inställningarna nedan, sedan `~/.local/bin`, `~/bin`,
-`/opt/homebrew/bin` och `/usr/local/bin`, sedan ditt inloggningsskal (`$SHELL -lic 'command -v …'`).
-Vill du ange sökvägarna uttryckligen, i `init.lua`:
+letar själv efter `rexpass`: först inställningen nedan, sedan `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`
+och `/usr/local/bin`, sedan ditt inloggningsskal (`$SHELL -lic 'command -v rexpass'`).
+Vill du ange sökvägen uttryckligen, i `init.lua`:
 
 ```lua
-local rp = require("rexpass")
-rp.bin = "/Users/du/.local/bin/rexpass"
-rp.rex = "/usr/local/bin/rex"      -- sökvägen som `command -v rex` ger i ditt skal
+require("rexpass").bin = "/Users/du/.local/bin/rexpass"
 ```
 
-(eller miljövariablerna `REXPASS_BIN` och `REXPASS_REX` i Rex-serverns miljö). Mapparna läggs också först i
-`PATH` för `rexpass`-processen, så att `rexpass type` hittar `rex send`.
+(eller miljövariabeln `REXPASS_BIN` i Rex-serverns miljö). Sökvägen till `rex` behövs inte: Lua-filen
+använder Rex Lua-API:t.
 
 ## Användning
 
@@ -92,12 +90,27 @@ rex.bind("cmd+shift+l", "rexpass_login")
 
 Därefter `rex config check` och `rex config reload`. Följande actions dyker upp i kommandopaletten:
 `rexpass: type password`, `type password + Enter`, `type username, Tab, password, Enter`, `unlock` och `lock`.
-Listan visar bara namn, användarnamn och URL. Lösenordet skrivs av `rexpass type` via `rex send`, så det går
-aldrig genom Lua. Är valvet låst visar listan "Vault is locked: unlock…" som öppnar en pane för huvudlösenordet.
+Listan visar bara namn, användarnamn och URL. Är valvet låst visar listan "Vault is locked: unlock…" som
+öppnar en pane för huvudlösenordet.
 
-Unlock-panen som öppnas när valvet är låst får fokus. `rex split` fokuserar den nya panen, men när paletten
-stängs kan fokus gå tillbaka, så Lua-koden fokuserar den igen en kort stund senare (`rex block focus`, 0,4 s).
-Ändra fördröjningen med `require("rexpass").focus_delay = 0.8` (sekunder) om fokus ändå hamnar fel.
+Allt görs med Rex Lua-API:t, inte med kommandot `rex`: unlock-panen öppnas med `rex.session.new_split`
+(med `focus = true`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "input", …)`.
+
+**Avvägning:** när du väljer en post hämtar Lua användarnamn och lösenord från agenten
+(`rexpass get --json`) och skriver in dem. Lösenordet passerar alltså genom Lua-processen här, till skillnad
+från `rexpass type` (som pipar det direkt till `rex send`). Det loggas, visas eller sparas inte, och sparas
+inte längre än anropet; felmeddelanden rensas från det.
+
+Var unlock-panen hamnar ställer du in i `init.lua`; riktningen och förhållandet är inte närmare dokumenterade
+i Rex, så pröva dig fram om den hamnar fel:
+
+```lua
+require("rexpass").split = { direction = "vertical", side = "after", ratio = 0.4 }
+```
+
+Fokus: Lua-API:t har ingen timer i config-actions, så den tidigare fördröjda omfokuseringen är borta. Om
+paletten som stängs ändå tar tillbaka fokus från unlock-panen får du klicka eller byta pane själv, eller
+säga till så tittar vi på en annan lösning.
 
 Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 mot en mock av Rex-API:t
 (`tests/test_lua.py`, kräver `lupa`), men **inte provad i en riktig Rex**.

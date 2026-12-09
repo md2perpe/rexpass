@@ -8,32 +8,38 @@
 --       rex.bind("cmd+shift+l", "rexpass_login")
 --   then:  rex config check && rex config reload
 --
--- Finding the programs: a Rex server started from the desktop has a minimal PATH
--- (/usr/bin:/bin:/usr/sbin:/sbin), so `rexpass` and `rex` are looked up in this order:
---   1. require("rexpass").bin / .rex, or the REXPASS_BIN / REXPASS_REX environment variables
+-- Everything is done with the Rex Lua API (rex.session.new_split, rex.block.call, ...),
+-- so the `rex` command is not needed. Only `rexpass` itself has to be found. A Rex server
+-- started from the desktop has a minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin), so it is
+-- looked up in this order:
+--   1. require("rexpass").bin, or the REXPASS_BIN environment variable
 --   2. ~/.local/bin, ~/bin, /opt/homebrew/bin, /usr/local/bin
---   3. your login shell (`$SHELL -lic 'command -v NAME'`)
+--   3. your login shell (`$SHELL -lic 'command -v rexpass'`)
 --   4. the bare name, resolved through PATH
--- To pin them explicitly, in init.lua (before the actions are used):
---       local rp = require("rexpass")
---       rp.bin = "/Users/me/.local/bin/rexpass"
---       rp.rex = "/usr/local/bin/rex"
--- The directories of both are also put first on PATH for the `rexpass` child process, so
--- that `rexpass type` finds `rex send`.
+-- To pin it explicitly, in init.lua (before the actions are used):
+--       require("rexpass").bin = "/Users/me/.local/bin/rexpass"
 -- Unlock the vault once with `rexpass unlock`, or just run the "rexpass: unlock" action.
 --
--- Secrets never pass through Lua: the picker only sees entry names, usernames and
--- URLs. The chosen password is typed by `rexpass type`, which pipes it to `rex send`.
+-- Where the unlock pane opens can be tuned the same way:
+--       require("rexpass").split = { direction = "vertical", side = "after", ratio = 0.4 }
 --
--- NOTE: written against the public Rex docs (rex.action, rex.ui.pick, rex.exec, ...).
--- It runs in Lua 5.1 against a mock of that API (see test_lua.py), but has not been
--- tried in a real Rex. Check it with `rex config check` before relying on it.
+-- Secrets: the picker only sees entry names, usernames and URLs. When you choose an entry,
+-- this script fetches the username and password from the agent (`rexpass get --json`) and
+-- types them into the pane with rex.block.call(..., "input", ...). So, unlike
+-- `rexpass type` (which pipes the password straight to `rex send`), the password does pass
+-- through Lua here. It is never logged, shown, or kept longer than the call.
+--
+-- NOTE: written against the public Rex docs (rex.action, rex.ui.pick, rex.exec,
+-- rex.session.new_split, rex.block.call). It runs in Lua 5.1 against a mock of that API
+-- (see tests/test_lua.py), but has not been tried in a real Rex. Check it with
+-- `rex config check` before relying on it.
 
 local M = {}
 M.bin = os.getenv("REXPASS_BIN")
-M.rex = os.getenv("REXPASS_REX")
--- Seconds to wait before focusing the unlock pane (so the palette has closed by then).
-M.focus_delay = 0.4
+-- The terminal block flavor, used to type into a pane and to open the unlock pane.
+M.flavor = "com.superlogical.terminal"
+-- How the unlock pane is split off the current one (see rex.session.new_split).
+M.split = { direction = "horizontal", side = "after", ratio = 0.5 }
 
 local function file_exists(path)
   if not (io and io.open) then return false end
@@ -44,7 +50,7 @@ end
 
 local cache = {}
 
--- Full path of `name`: configured value, well-known folders, login shell, else the bare name.
+-- Full path of `rexpass`: configured value, well-known folders, login shell, else the bare name.
 local function find(name, configured)
   if configured and configured ~= "" then return configured end
   if cache[name] then return cache[name] end
@@ -80,20 +86,13 @@ local function find(name, configured)
 end
 
 local function bin() return find("rexpass", M.bin) end
-local function rexbin() return find("rex", M.rex) end
 
--- Environment for the `rexpass` child: PATH with the folders of rexpass and rex in front.
+-- Environment for the `rexpass` child: PATH with rexpass's own folder in front.
 local function child_env()
-  local dirs, seen = {}, {}
-  local function add(d)
-    if d and d ~= "" and not seen[d] then
-      seen[d] = true
-      dirs[#dirs + 1] = d
-    end
-  end
-  for _, p in ipairs({ bin(), rexbin() }) do add(p:match("^(.*)/[^/]+$")) end
-  add(os.getenv("PATH"))
-  return { PATH = table.concat(dirs, ":") }
+  local path = os.getenv("PATH")
+  local dir = bin():match("^(.*)/[^/]+$")
+  if dir and dir ~= "" then path = dir .. (path and path ~= "" and (":" .. path) or "") end
+  return path and { PATH = path } or nil
 end
 
 -- Pseudo-entries shown in the picker when there is something to tell the user.
@@ -117,60 +116,61 @@ local function show_problem(title, detail, command)
   })
 end
 
+-- Remove every occurrence of `secret` from `text` (plain-text match, no patterns).
+local function scrub(text, secret)
+  text = tostring(text)
+  if not secret or secret == "" then return text end
+  local out, from = {}, 1
+  while true do
+    local a, b = text:find(secret, from, true)
+    if not a then break end
+    out[#out + 1] = text:sub(from, a - 1)
+    out[#out + 1] = "***"
+    from = b + 1
+  end
+  out[#out + 1] = text:sub(from)
+  return table.concat(out)
+end
+
 -- A short, single-string description of a failed rex.exec result (or of its `nil, err`).
-local function describe_failure(r, err)
+-- With `stderr_only` the output is never used as a fallback (it may hold secrets).
+local function describe_failure(r, err, stderr_only)
   if not r then return tostring(err) end
   local text = r.stderr or ""
-  if text:match("^%s*$") then text = r.stdout or "" end
+  if text:match("^%s*$") and not stderr_only then text = r.stdout or "" end
   text = text:gsub("^%s+", "")
   text = text:gsub("%s+$", "")
   if text == "" then text = "exit code " .. tostring(r.code) end
   return text:sub(1, 300)
 end
 
--- `rex split` focuses the new pane, but the palette closing afterwards can hand focus back to the
--- old one. So focus the new block again a moment later, from a detached background command
--- (`rex block focus`), which outlives this action. Best effort: failures are only logged.
-local function focus_later(ctx, json_text)
-  local ok, info = pcall(rex.json.decode, json_text or "")
-  local id = ok and type(info) == "table" and type(info.block_ids) == "table" and info.block_ids[1]
-  if not id then
-    rex.log("error", "rexpass: could not read the new pane's id, so it is not focused again")
-    return
-  end
-  local argv = { "/bin/sh", "-c", 'sleep "$1"; shift; exec "$@"', "sh", tostring(M.focus_delay),
-                 rexbin(), "block", "focus" }
-  if ctx.session_id then
-    argv[#argv + 1] = "-s"
-    argv[#argv + 1] = ctx.session_id
-  end
-  argv[#argv + 1] = id
-  local started, err = pcall(function() return rex.exec.start(argv, { detach = true, env = child_env() }) end)
-  if not started then rex.log("error", "rexpass: could not focus the unlock pane: " .. tostring(err)) end
-end
-
--- Open an unlock pane next to the current one. The pane runs `rexpass unlock`, where the
--- master password is typed with a normal masked prompt, and closes when it finishes.
+-- Open an unlock pane next to the current one. The pane runs `rexpass unlock --hold`, where the
+-- master password is typed with a normal masked prompt; it closes when it finishes.
+-- Returns true, or false and a description of what went wrong.
 local function open_unlock_pane(ctx)
-  local argv = { rexbin(), "split" }
-  if ctx.session_id then
-    argv[#argv + 1] = "-s"
-    argv[#argv + 1] = ctx.session_id
-  end
-  for _, a in ipairs({ "--json", "--split=below", "--ratio", "25", "--label", "rexpass-unlock", "--", bin(), "unlock", "--hold" }) do
-    argv[#argv + 1] = a
-  end
-  local r, err = rex.exec(argv, { timeout = 10, env = child_env() })
-  if r and r.ok then
-    focus_later(ctx, r.stdout)
-    return true
-  end
-  return false, describe_failure(r, err), table.concat(argv, " ")
+  local split = M.split or {}
+  local spec = {
+    direction = split.direction or "horizontal",
+    side = split.side or "after",
+    ratio = split.ratio or 0.5,
+    focus = true,
+    layout = rex.layout.block({
+      flavor = M.flavor,
+      options = { command = { bin(), "unlock", "--hold" } },
+    }),
+  }
+  if ctx.session_id then spec.session_id = ctx.session_id end
+  if ctx.block_id then spec.anchor_id = ctx.block_id end
+
+  local ok, res, err = pcall(rex.session.new_split, spec)
+  if not ok then return false, tostring(res) end
+  if res == nil then return false, tostring(err or "rex.session.new_split failed") end
+  return true
 end
 
 local function unlock_with_feedback(ctx)
-  local ok, detail, command = open_unlock_pane(ctx)
-  if not ok then show_problem("Could not open the unlock pane", detail, command) end
+  local ok, detail = open_unlock_pane(ctx)
+  if not ok then show_problem("Could not open the unlock pane", detail, "rex.session.new_split") end
 end
 
 -- Show the entries and return the chosen entry name (or nil).
@@ -185,7 +185,7 @@ local function choose(ctx, title)
   elseif r.code == 3 then
     items = { { id = UNLOCK, title = "Vault is locked: unlock…", subtitle = "Opens a pane for the master password", icon = "gear" } }
   elseif not r.ok then
-    items = { { id = NOTHING, title = "rexpass failed", subtitle = (r.stderr or ""):gsub("%s+$", ""), icon = "gear" } }
+    items = { { id = NOTHING, title = "rexpass failed", subtitle = describe_failure(r, err), icon = "gear" } }
   else
     local list = rex.json.decode(r.stdout) or {}
     items = {}
@@ -212,20 +212,49 @@ local function choose(ctx, title)
   return id
 end
 
-local function type_entry(ctx, name, flags)
-  local argv = { "type", name }
-  if ctx.block_id then
-    argv[#argv + 1] = "-b"
-    argv[#argv + 1] = ctx.block_id
+-- The pieces to type, in order: username, Tab, password, Enter (each only when asked for;
+-- an empty username is skipped, since an empty text part is pointless).
+local function input_parts(cred, opts)
+  local parts = {}
+  if opts.user and type(cred.username) == "string" and cred.username ~= "" then
+    parts[#parts + 1] = { text = cred.username }
   end
-  for _, f in ipairs(flags) do argv[#argv + 1] = f end
-  local r, err = rexpass(argv)
+  if opts.tab then parts[#parts + 1] = { key = "tab" } end
+  parts[#parts + 1] = { text = cred.password }
+  if opts.enter then parts[#parts + 1] = { key = "enter" } end
+  return parts
+end
+
+-- Fetch the entry's credentials from the agent and type them into the current pane.
+local function type_entry(ctx, name, opts)
+  local shown = bin() .. " get " .. name .. " --json"
+  local r, err = rexpass({ "get", name, "--json" })
   if not r or not r.ok then
-    show_problem("Could not type the password", describe_failure(r, err), bin() .. " " .. table.concat(argv, " "))
+    -- stderr only: stdout of a successful `get --json` is the password.
+    show_problem("Could not get the password", describe_failure(r, err, true), shown)
+    return
+  end
+
+  local okj, cred = pcall(rex.json.decode, r.stdout or "")
+  r = nil
+  local secret = okj and type(cred) == "table" and cred.password or nil
+  if type(secret) ~= "string" or secret == "" then
+    show_problem("Could not get the password", "unexpected reply from rexpass", shown)
+    return
+  end
+
+  local call = { parts = input_parts(cred, opts) }
+  if ctx.block_id then call.block_id = ctx.block_id end
+  local ok, res, cerr = pcall(rex.block.call, M.flavor, "input", call)
+  call, cred = nil, nil
+  if not ok then
+    show_problem("Could not type the password", scrub(res, secret), "rex.block.call input")
+  elseif res == nil and cerr ~= nil then
+    show_problem("Could not type the password", scrub(cerr, secret), "rex.block.call input")
   end
 end
 
-local function define(name, title, description, flags)
+local function define(name, title, description, opts)
   rex.action({
     name = name,
     title = title,
@@ -234,7 +263,7 @@ local function define(name, title, description, flags)
     keywords = "password secret login credentials",
     run = function(ctx, args)
       local entry = choose(ctx, title)
-      if entry then type_entry(ctx, entry, flags) end
+      if entry then type_entry(ctx, entry, opts) end
     end,
   })
 end
@@ -242,9 +271,9 @@ end
 define("rexpass_type", "rexpass: type password",
   "Pick an entry and type its password into the focused pane (no Enter).", {})
 define("rexpass_type_enter", "rexpass: type password + Enter",
-  "Pick an entry, type its password into the focused pane and press Enter.", { "--enter" })
+  "Pick an entry, type its password into the focused pane and press Enter.", { enter = true })
 define("rexpass_login", "rexpass: type username, Tab, password, Enter",
-  "Pick an entry and fill a login form in the focused pane.", { "--user", "--tab", "--enter" })
+  "Pick an entry and fill a login form in the focused pane.", { user = true, tab = true, enter = true })
 
 rex.action({
   name = "rexpass_unlock",

@@ -324,6 +324,19 @@ class AgentTests(Base):
             self.assertEqual(rexpass.main(["--vault", str(self.path), "get", "site", "--show"]), 0)
             self.assertEqual(out.getvalue().strip(), "pw!")
 
+    def test_get_json_via_agent(self):
+        self.start(**{"github-work": {"username": "me", "password": "pw!", "url": "https://x"}})
+        with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")), \
+             mock.patch("sys.stdout", new=io.StringIO()) as out:
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "--agent-only", "get", "hub", "--json"]), 0)
+        # the resolved (full) name is reported, and nothing but name/username/password
+        self.assertEqual(json.loads(out.getvalue()), {"name": "github-work", "username": "me", "password": "pw!"})
+
+    def test_get_json_when_locked_exits_3(self):
+        rexpass.Vault.create(self.path, "m")
+        with mock.patch("getpass.getpass", side_effect=AssertionError("must not prompt")):
+            self.assertEqual(rexpass.main(["--vault", str(self.path), "--agent-only", "get", "x", "--json"]), 3)
+
     def test_ls_json_via_agent(self):
         self.start(site={"username": "bob", "password": "pw!", "url": "https://x"})
         with mock.patch("sys.stdout", new=io.StringIO()) as out:
