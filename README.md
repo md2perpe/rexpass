@@ -144,3 +144,7 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -e .
 python -m unittest discover -s tests -v
 ```
+
+## Licens
+
+[MIT](LICENSE)
