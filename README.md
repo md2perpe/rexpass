@@ -1,35 +1,27 @@
 # rexpass
 
-Krypterad lösenordshanterare för terminalen, gjord för [Rex](https://www.superlogical.com/rex).
-Python 3.11+. Installeras som kommandot `rexpass`.
+Krypterad lösenordshanterare för terminalen. Python 3.11+. Installeras som kommandot `rexpass` och fungerar i vilken
+terminal som helst. För [Rex](https://www.superlogical.com/rex) finns pluginen
+[rex-password](https://github.com/md2perpe/rex-password), som skriver in lösenord från kommandopaletten.
 
 ## Kom igång
 
-1. Installera [Rex](https://www.superlogical.com/rex).
-2. Installera rexpass (Python 3.11+), se [Installation](#installation):
+1. Installera rexpass (Python 3.11+), se [Installation](#installation):
    ```bash
    pipx install git+https://github.com/md2perpe/rexpass.git
    ```
-3. Skapa ett valv. Du får ange ett huvudlösenord, två gånger. Det går inte att återställa om du glömmer det.
+2. Skapa ett valv. Du får ange ett huvudlösenord, två gånger. Det går inte att återställa om du glömmer det.
    ```bash
    rexpass init
    ```
-4. Kopiera Lua-filen till Rex konfigurationsmapp (`~/.config/rex`):
+3. Lägg till din första post och lås upp:
    ```bash
-   rexpass lua --install
+   rexpass add NAMN
+   rexpass unlock
+   rexpass get NAMN
    ```
-5. Läs in den i `~/.config/rex/init.lua`. Tangentbindningarna är valfria, alla actions finns i paletten ändå:
-   ```lua
-   require("rexpass")
-   rex.bind("cmd+shift+p", "rexpass_type")    -- välj tangenter själv
-   rex.bind("cmd+shift+l", "rexpass_login")
-   ```
-   Kör sedan `rex config check && rex config reload`.
-6. Lägg till din första post och lås upp. I kommandopaletten: `rexpass: add entry`, sedan `rexpass: type password`
-   (är valvet låst visas "Vault is locked: unlock…"). Eller i ett skal: `rexpass add NAMN`, `rexpass unlock`.
-
-Hittar Rex inte `rexpass` (vanligt med pyenv), ange sökvägen i `init.lua` före `require`-raden används:
-`require("rexpass").bin = "/full/sökväg/till/rexpass"`. Mer om varje del finns i avsnitten nedan.
+4. Vill du använda det från Rex kommandopalett, installera pluginen
+   [rex-password](https://github.com/md2perpe/rex-password) (se [Rex-plugin](#rex-plugin)).
 
 ## Installation
 
@@ -47,17 +39,6 @@ rekommenderas inte globalt: moderna Python-installationer vägrar (PEP 668), och
 en shim som är knuten till en Python-version.
 
 Paketet ligger inte på PyPI. `cryptography` installeras automatiskt. Kontrollera med `rexpass --version`.
-Rex-servern har ofta bara en minimal `PATH` (på macOS `/usr/bin:/bin:/usr/sbin:/sbin`), så `rexpass.lua`
-letar själv efter `rexpass`: först inställningen nedan, sedan `~/.local/bin`, `~/bin`, `/opt/homebrew/bin`
-och `/usr/local/bin`, sedan ditt inloggningsskal (`$SHELL -lic 'command -v rexpass'`).
-Vill du ange sökvägen uttryckligen, i `init.lua`:
-
-```lua
-require("rexpass").bin = "/Users/du/.local/bin/rexpass"
-```
-
-(eller miljövariabeln `REXPASS_BIN` i Rex-serverns miljö). Sökvägen till `rex` behövs inte: Lua-filen
-använder Rex Lua-API:t.
 
 ## Backends: var lösenorden ligger
 
@@ -71,14 +52,14 @@ Som standard sparar rexpass allt i sin egen krypterade valvfil. Du kan i ställe
 
 Välj med `rexpass backend pass` (sparas i `~/.config/rexpass/config.toml`), med miljövariabeln `REXPASS_BACKEND`
 eller med flaggan `--backend` (flagga går före miljövariabel, som går före konfigfil). `rexpass backend` visar vad som gäller.
-Rex-skriptet läser konfigfilen, så du behöver inte ställa in något i Rex-serverns miljö.
+Rex-pluginen kör bara kommandot `rexpass`, så den följer samma val utan att du ställer in något i Rex.
 
-Alla kommandon (`add`, `get`, `ls`, `show`, `rm`, `type` och paletten i Rex) fungerar likadant oavsett backend.
+Alla kommandon (`add`, `get`, `ls`, `show`, `rm`, `type` och Rex-pluginen) fungerar likadant oavsett backend.
 Det som skiljer:
 
 - **pass:** inget huvudlösenord och inget `init` (du har redan ett `pass init`). `rexpass unlock` frågar efter
   GPG-lösenordet och lämnar det till gpg-agent (lämna tomt för att i stället få pinentry). `rexpass lock` rensar gpg-agents
-  cache (`gpgconf --reload gpg-agent`). Är det låst får Rex-skriptet exit 3 och visar "Vault is locked: unlock…", precis som
+  cache (`gpgconf --reload gpg-agent`). Är det låst får Rex-pluginen exit 3 och visar "Vault is locked: unlock…", precis som
   med filvalvet. Posternas namn är sökvägar (`web/github`). Filformatet är det vanliga: första raden är lösenordet, sedan
   `username: …` och `url: …`, resten är anteckningar. Listan i paletten visar bara namn (användarnamn och URL ligger i de
   krypterade filerna, och att dekryptera alla för listan vore långsamt). `pass` och `gpg` måste finnas i `PATH`.
@@ -129,67 +110,23 @@ rexpass lock              # glöm nyckeln direkt
 Medan agenten körs fråger `get`, `ls`, `show` och `type` den i stället för att be om huvudlösenordet.
 Den låser sig själv efter 15 minuters inaktivitet (`-t MIN`, `0` = aldrig), läser om valvet när filen ändras
 och låser sig om huvudlösenordet byts. `--agent-only` gör att ett kommando aldrig frågar efter lösenord:
-det använder agenten eller avslutar med kod 3 (används av Lua-genvägen).
+det använder agenten eller avslutar med kod 3 (används av Rex-pluginen).
 
 - Socket: `/tmp/rexpass-<uid>/agent.sock` (läge 0600 i en katalog med 0700), byt med `REXPASS_SOCK`.
 - Varje anslutning kontrolleras mot ditt uid (SO_PEERCRED på Linux). `ls` returnerar aldrig lösenord.
 - Agenten stänger av core dumps och ptrace (Linux) men håller nyckeln i processminnet, så den som är root på maskinen kan läsa den.
 - Unix-sockets och `fork` krävs: Linux och macOS, inte Windows.
 
-## Genväg i Rex (palett)
+## Rex-plugin
 
-```bash
-rexpass lua --install     # kopierar rexpass.lua till Rex konfigurationsmapp (~/.config/rex)
-rexpass lua               # skriver bara ut var filen ligger i det installerade paketet
-```
+Kommandopalett-delen (välj en post och skriv in den i panen, lås upp, lägg till, lås) ligger i ett eget repo:
+[rex-password](https://github.com/md2perpe/rex-password). Den är bara ett gränssnitt mot kommandot `rexpass`
+och behöver `rexpass` 0.1.0 eller nyare. Det är de här delarna av kommandoraden den använder:
 
-Är Rex konfigurationsmapp en annan (`REX_CONFIG`) anger du den med `--to MAPP`.
-
-I `~/.config/rex/init.lua`:
-
-```lua
-require("rexpass")
-rex.bind("cmd+shift+p", "rexpass_type")   -- välj tangenter själv
-rex.bind("cmd+shift+l", "rexpass_login")
-```
-
-Därefter `rex config check` och `rex config reload`. Följande actions dyker upp i kommandopaletten:
-`rexpass: type password`, `type password + Enter`, `type username, Tab, password, Enter`, `add entry`, `unlock` och `lock`.
-Listan visar bara namn, användarnamn och URL. `rexpass: lock` bekräftar med en rad ("The vault is locked") i paletten; Rex har inget meddelande-API för config-actions, så Enter eller Esc stänger raden. Är valvet låst visar listan "Vault is locked: unlock…" som
-öppnar en pane för huvudlösenordet.
-
-`rexpass: add entry` registrerar ett nytt lösenord: namn och användarnamn (valfritt) anges i paletten (`rex.ui.input`),
-sedan väljer du att generera lösenordet eller skriva det själv (då frågas det två gånger, och olika svar sparar ingenting). Själva lösenordet och huvudlösenordet frågas
-alltid (maskerat) i en ny pane som kör `rexpass add --hold`, aldrig i paletten. Panen väntar på Enter så att
-resultatet hinner läsas. Finns namnet redan får du ett felmeddelande; skriv över med `rexpass add -f` i skalet. URL och anteckningar sätts med `rexpass add --url … --notes …` i skalet.
-Fältnamnen i `rex.ui.input` (`title`, `placeholder`) är gissade efter `rex.ui.pick`, så säg till om Rex klagar.
-
-Allt görs med Rex Lua-API:t, inte med kommandot `rex`: unlock-panen öppnas med `rex.session.new_split`
-(med `focus = true`, blocktypen `com.superlogical.terminal.shell`) och inmatningen sker med `rex.block.call("com.superlogical.terminal", "write", …)` (och, om servern saknar `write`, `"input"`; ordningen ändras med `require("rexpass").methods = { "input", "write" }`). Saknas båda visar paletten vilka metoder som provats; `rex block inspect --json` visar vad din Rex-server erbjuder.
-
-**Avvägning:** när du väljer en post hämtar Lua användarnamn och lösenord från agenten
-(`rexpass get --json`) och skriver in dem. Lösenordet passerar alltså genom Lua-processen här, till skillnad
-från `rexpass type` (som pipar det direkt till `rex send`). Det loggas, visas eller sparas inte, och sparas
-inte längre än anropet; felmeddelanden rensas från det.
-
-Standard är en pane under den nuvarande (`vertical`, `after`, gamla panen behåller 75 %). Var unlock-panen hamnar ställer du in i `init.lua`; riktningen och förhållandet är inte närmare dokumenterade
-i Rex, så pröva dig fram om den hamnar fel:
-
-```lua
-require("rexpass").split = { direction = "horizontal", side = "after", ratio = 0.6 }
-```
-
-Fokus: unlock-panen öppnas med `focus = true`, och som sista steg i actionen anropas dessutom
-`rex.session.focus_block` på den nya panen. Rex dokumenterar inte vad paletten gör med fokus när den stängs,
-och config-actions har inga timers, så det går inte att fokusera "efter" paletten. Om panen ändå inte får
-fokus: bind en egen tangent till unlock-actionen, så öppnas ingen palett alls:
-
-```lua
-rex.bind("cmd+shift+u", "rexpass_unlock")
-```
-
-Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 mot en mock av Rex-API:t
-(`tests/test_lua.py`, kräver `lupa`), men **inte provad i en riktig Rex**.
+- `ls --json` och `get NAMN --json` (poster som JSON; `ls` returnerar aldrig lösenord)
+- `--agent-only` (fråga aldrig efter lösenord, avsluta med kod 3 om valvet är låst)
+- `unlock --hold` och `add --hold` (för paner som stängs när kommandot avslutas)
+- `lock`, `status`
 
 ## Säkerhet
 
@@ -204,6 +141,6 @@ Lua-filen är skriven mot den publika dokumentationen. Den är körd i Lua 5.1 m
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate
-pip install -e ".[test]"          # "test" lägger till lupa för Lua-testerna
+pip install -e .
 python -m unittest discover -s tests -v
 ```

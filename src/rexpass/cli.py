@@ -13,7 +13,6 @@ import re
 import base64
 import getpass
 import hashlib
-import importlib.resources
 import json
 import os
 import secrets
@@ -280,7 +279,7 @@ def open_vault(args) -> Vault:
 #
 # `rexpass unlock` asks for the master password once (masked, in a real terminal),
 # then keeps the decrypted vault in a background process and answers requests over a
-# Unix socket. That lets non-interactive callers (Rex Lua actions) read entries
+# Unix socket. That lets non-interactive callers (such as the Rex plugin) read entries
 # without any password prompt. The socket is 0600 in a 0700 directory, every
 # connection is checked against our uid, and the agent locks itself after being idle.
 
@@ -651,7 +650,7 @@ def _add(args):
 
 def cmd_get(args):
     name, e = load_entry(args, args.name)
-    if args.json:  # for scripts (the Rex Lua integration): name, username and password
+    if args.json:  # for scripts (the rex-password plugin): name, username and password
         print(json.dumps({"name": name, "username": e["username"], "password": e["password"]}))
         return
     if args.field != "password":
@@ -728,37 +727,6 @@ def cmd_passwd(args):
     except (AgentUnavailable, VaultError):
         pass
     print("Master password changed.")
-
-
-def lua_file() -> Path:
-    """The Rex Lua integration shipped inside this package."""
-    return Path(str(importlib.resources.files("rexpass") / "data" / "rexpass.lua"))
-
-
-def rex_config_dir() -> Path:
-    """Where Rex reads init.lua: $REX_CONFIG's folder, else the platform default."""
-    env = os.environ.get("REX_CONFIG")
-    if env:
-        return Path(env).expanduser().parent
-    if sys.platform == "win32":
-        return Path(os.environ.get("APPDATA", "~")).expanduser() / "rex"
-    base = os.environ.get("XDG_CONFIG_HOME")
-    return (Path(base).expanduser() if base else Path.home() / ".config") / "rex"
-
-
-def cmd_lua(args):
-    src = lua_file()
-    if not args.install:
-        print(src)
-        return
-    dest_dir = args.to or rex_config_dir()
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "rexpass.lua"
-    shutil.copyfile(src, dest)
-    print(f"Installed {dest}")
-    print("Now add to your Rex init.lua, then run `rex config check` and `rex config reload`:")
-    print('    require("rexpass")')
-    print('    rex.bind("cmd+shift+p", "rexpass_type")   -- pick your own keys')
 
 
 NO_INPUT = "No input available (end of file). Is this running in a terminal that can be typed into?"
@@ -946,11 +914,6 @@ def build_parser() -> argparse.ArgumentParser:
     u.set_defaults(fn=cmd_unlock)
     sub.add_parser("lock", help="stop the agent").set_defaults(fn=cmd_lock)
     sub.add_parser("status", help="is the agent unlocked?").set_defaults(fn=cmd_status)
-
-    x = sub.add_parser("lua", help="locate or install the Rex command-palette integration (rexpass.lua)")
-    x.add_argument("--install", action="store_true", help="copy it into the Rex config folder")
-    x.add_argument("--to", type=Path, help="install into this folder instead of the Rex config folder")
-    x.set_defaults(fn=cmd_lua)
 
     sub.add_parser("passwd", help="change the master password").set_defaults(fn=cmd_passwd)
 

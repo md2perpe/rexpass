@@ -497,36 +497,6 @@ class PackagingTests(Base):
         import rexpass as pkg
         self.assertEqual(out.getvalue().strip(), f"rexpass {pkg.__version__}")
 
-    def test_lua_file_is_shipped_and_prints_path(self):
-        f = rexpass.lua_file()
-        self.assertTrue(f.is_file())
-        self.assertIn("rex.action", f.read_text())
-        with mock.patch("sys.stdout", new=io.StringIO()) as out:
-            self.assertEqual(rexpass.main(["lua"]), 0)
-        self.assertEqual(out.getvalue().strip(), str(f))
-
-    def test_lua_install_to_folder(self):
-        dest = Path(self.tmp.name) / "cfg" / "rex"
-        with mock.patch("sys.stdout", new=io.StringIO()) as out:
-            self.assertEqual(rexpass.main(["lua", "--install", "--to", str(dest)]), 0)
-        self.assertEqual((dest / "rexpass.lua").read_text(), rexpass.lua_file().read_text())
-        self.assertIn('require("rexpass")', out.getvalue())
-
-    def test_rex_config_dir_precedence(self):
-        home = Path(self.tmp.name) / "home"
-        with mock.patch.dict(os.environ, {"HOME": str(home)}, clear=False):
-            os.environ.pop("REX_CONFIG", None)
-            os.environ.pop("XDG_CONFIG_HOME", None)
-            self.assertEqual(rexpass.rex_config_dir(), home / ".config" / "rex")
-            os.environ["XDG_CONFIG_HOME"] = str(home / "xdg")
-            self.assertEqual(rexpass.rex_config_dir(), home / "xdg" / "rex")
-            os.environ["REX_CONFIG"] = str(home / "custom" / "init.lua")
-            self.assertEqual(rexpass.rex_config_dir(), home / "custom")
-
-
-class DaemonTests(Base):
-    """Real `unlock` as a detached process (real fork), driven through a pty for the password."""
-
     def test_unlock_fork_serve_lock(self):
         import pty, select, subprocess, sys
         rexpass.Vault.create(self.path, "m").put("site", username="bob", password="pw!")
