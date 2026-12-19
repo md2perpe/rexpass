@@ -25,9 +25,11 @@ class Base(unittest.TestCase):
         self.addCleanup(p.stop)
         # Never touch a real agent socket from tests.
         self.sock = Path(self.tmp.name) / "agent.sock"
-        e = mock.patch.dict(os.environ, {"REXPASS_SOCK": str(self.sock)})
+        e = mock.patch.dict(os.environ, {"REXPASS_SOCK": str(self.sock),
+                                         "REXPASS_CONFIG": str(Path(self.tmp.name) / "no-config.toml")})
         e.start()
         self.addCleanup(e.stop)
+        os.environ.pop("REXPASS_BACKEND", None)  # (restored by the patch above)
 
 
 class CryptoTests(Base):
@@ -419,7 +421,7 @@ class AgentTests(Base):
 class UnlockPromptTests(Base):
     def args(self, **kw):
         import argparse
-        return argparse.Namespace(vault=self.path, hold=False, **kw)
+        return argparse.Namespace(vault=self.path, hold=False, store=None, **kw)
 
     def test_missing_vault_says_so(self):
         with self.assertRaisesRegex(rexpass.VaultError, "rexpass init"):

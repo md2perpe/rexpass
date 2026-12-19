@@ -59,6 +59,36 @@ require("rexpass").bin = "/Users/du/.local/bin/rexpass"
 (eller miljövariabeln `REXPASS_BIN` i Rex-serverns miljö). Sökvägen till `rex` behövs inte: Lua-filen
 använder Rex Lua-API:t.
 
+## Backends: var lösenorden ligger
+
+Som standard sparar rexpass allt i sin egen krypterade valvfil. Du kan i stället använda ett befintligt lager:
+
+| backend | lagrar i | låsning |
+|---|---|---|
+| `file` (standard) | rexpass egen krypterade fil | huvudlösenord + rexpass agent (`rexpass unlock`) |
+| `pass` | [pass](https://www.passwordstore.org/) (GPG-filer i `~/.password-store`) | gpg-agent |
+| `keychain` | macOS nyckelring, via `security` | macOS |
+
+Välj med `rexpass backend pass` (sparas i `~/.config/rexpass/config.toml`), med miljövariabeln `REXPASS_BACKEND`
+eller med flaggan `--backend` (flagga går före miljövariabel, som går före konfigfil). `rexpass backend` visar vad som gäller.
+Rex-skriptet läser konfigfilen, så du behöver inte ställa in något i Rex-serverns miljö.
+
+Alla kommandon (`add`, `get`, `ls`, `show`, `rm`, `type` och paletten i Rex) fungerar likadant oavsett backend.
+Det som skiljer:
+
+- **pass:** inget huvudlösenord och inget `init` (du har redan ett `pass init`). `rexpass unlock` frågar efter
+  GPG-lösenordet och lämnar det till gpg-agent (lämna tomt för att i stället få pinentry). `rexpass lock` rensar gpg-agents
+  cache (`gpgconf --reload gpg-agent`). Är det låst får Rex-skriptet exit 3 och visar "Vault is locked: unlock…", precis som
+  med filvalvet. Posternas namn är sökvägar (`web/github`). Filformatet är det vanliga: första raden är lösenordet, sedan
+  `username: …` och `url: …`, resten är anteckningar. Listan i paletten visar bara namn (användarnamn och URL ligger i de
+  krypterade filerna, och att dekryptera alla för listan vore långsamt). `pass` och `gpg` måste finnas i `PATH`.
+- **keychain:** en post per nyckelringsobjekt (tjänst `rexpass:NAMN`, konto `rexpass`; användarnamn, URL och anteckningar
+  som JSON i kommentarsfältet). Bara objekt vars tjänst börjar med `rexpass:` listas eller ändras. Annan nyckelring med
+  `REXPASS_KEYCHAIN=/sökväg/till/x.keychain-db`. **Skrivet efter dokumentationen och provat mot en attrapp av `security`, inte
+  på en riktig Mac.** `security add-generic-password` tar lösenordet som argument, så det syns kort för andra processer hos
+  samma användare (`ps`) när du lägger till eller ändrar en post. Att läsa påverkas inte.
+- `init` och `passwd` gäller bara filvalvet. Befintliga poster flyttas inte automatiskt mellan backends.
+
 ## Användning
 
 ```bash

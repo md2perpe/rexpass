@@ -9,6 +9,7 @@ Requires: Python 3.11+, the `cryptography` package.
 from __future__ import annotations
 
 import argparse
+import re
 import base64
 import getpass
 import hashlib
@@ -32,21 +33,17 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+import tomllib
+
 from . import __version__
+from .backends import BACKENDS, Backend
+from .errors import Locked, VaultError, resolve_name
 
 MAGIC = "rexpass"
 VERSION = 1
 # scrypt cost: ~128 MiB, well above the interactive minimum from the RFC 7914 notes.
 KDF = {"name": "scrypt", "n": 2**15, "r": 8, "p": 1}
 CLIP_SECONDS = 20
-
-
-class VaultError(Exception):
-    pass
-
-
-class Locked(VaultError):
-    """No agent is running and prompting is not allowed (exit code 3)."""
 
 
 class AgentUnavailable(Exception):
@@ -181,14 +178,8 @@ class Vault:
 
     def resolve(self, name: str) -> tuple[str, dict]:
         """Exact name first, then a unique case-insensitive substring match."""
-        if name in self.entries:
-            return name, self.entries[name]
-        matches = [n for n in self.entries if name.lower() in n.lower()]
-        if len(matches) == 1:
-            return matches[0], self.entries[matches[0]]
-        if not matches:
-            raise VaultError(f"No entry named '{name}'.")
-        raise VaultError("Ambiguous name, matches: " + ", ".join(sorted(matches)))
+        found = resolve_name(self.entries, name)
+        return found, self.entries[found]
 
     def get(self, name: str) -> dict:
         return self.resolve(name)[1]
@@ -489,6 +480,76 @@ def _harden_process() -> None:
         pass
 
 
+# --------------------------------------------------------------------------- backends
+#
+# The default backend is rexpass's own encrypted vault file (with the agent above). Others (`pass`,
+# the macOS keychain) are in backends.py: they lock themselves, so no master password and no agent.
+
+BACKEND_NAMES = ("file", *BACKENDS)
+
+
+def config_path() -> Path:
+    env = os.environ.get("REXPASS_CONFIG")
+    if env:
+        return Path(env).expanduser()
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or "~/.config").expanduser()
+    return base / "rexpass" / "config.toml"
+
+
+def _config_backend() -> str | None:
+    try:
+        with open(config_path(), "rb") as f:
+            value = tomllib.load(f).get("backend")
+    except FileNotFoundError:
+        return None
+    except (tomllib.TOMLDecodeError, OSError) as e:
+        raise VaultError(f"Cannot read {config_path()}: {e}") from None
+    return None if value is None else str(value)
+
+
+def backend_name(flag: str | None = None) -> tuple[str, str]:
+    """(name, where it was set): --backend, then $REXPASS_BACKEND, then the config file, then `file`."""
+    for value, source in ((flag, "--backend"), (os.environ.get("REXPASS_BACKEND"), "$REXPASS_BACKEND")):
+        if value:
+            name = value
+            break
+    else:
+        value = _config_backend()
+        name, source = (value, str(config_path())) if value else ("file", "default")
+    if name not in BACKEND_NAMES:
+        raise VaultError(f"Unknown backend '{name}' (from {source}). Choose one of: {', '.join(BACKEND_NAMES)}.")
+    return name, source
+
+
+def make_store(name: str, interactive: bool) -> Backend | None:
+    return None if name == "file" else BACKENDS[name](interactive=interactive)
+
+
+def cmd_backend(args):
+    if args.choice is None:
+        name, source = backend_name(args.backend)
+        print(f"{name}  (from {source})")
+        return
+    if args.choice not in BACKEND_NAMES:
+        raise VaultError(f"Unknown backend '{args.choice}'. Choose one of: {', '.join(BACKEND_NAMES)}.")
+    path = config_path()
+    text = path.read_text() if path.exists() else ""
+    line = f'backend = "{args.choice}"'
+    if re.search(r"(?m)^\s*backend\s*=", text):
+        text = re.sub(r"(?m)^\s*backend\s*=.*$", line, text)
+    else:
+        text = line + "\n" + text
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise VaultError(f"Not changing {path}: it would not be valid TOML ({e}).") from None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    print(f"Backend is now '{args.choice}' ({path}).")
+    if os.environ.get("REXPASS_BACKEND"):
+        print("Note: $REXPASS_BACKEND is set and takes precedence.", file=sys.stderr)
+
+
 def _not_available(args) -> VaultError:
     """Why --agent-only found no agent: there is no vault at all, or it is just locked."""
     if not args.vault.exists():
@@ -498,6 +559,9 @@ def _not_available(args) -> VaultError:
 
 def load_entry(args, name: str) -> tuple[str, dict]:
     """Entry via the agent if one is unlocked, otherwise by asking for the master password."""
+    if args.store:
+        found = args.store.resolve(name)
+        return found, args.store.read(found)
     try:
         r = agent_request("get", name=name, vault=_vault_id(args.vault))
     except AgentUnavailable:
@@ -511,6 +575,8 @@ def load_entry(args, name: str) -> tuple[str, dict]:
 
 def load_entries(args) -> dict:
     """All entries without passwords."""
+    if args.store:
+        return args.store.list(probe=args.agent_only)
     try:
         r = agent_request("list", vault=_vault_id(args.vault))
     except AgentUnavailable:
@@ -525,7 +591,13 @@ def load_entries(args) -> dict:
 # --------------------------------------------------------------------------- commands
 
 
+def _external_only(args, what: str) -> None:
+    raise VaultError(f"{what} does not apply to the '{args.backend_name}' backend.")
+
+
 def cmd_init(args):
+    if args.store:
+        _external_only(args, "`init`")
     if args.vault.exists():
         raise VaultError(f"Vault already exists: {args.vault}")
     pw = ask_master(confirm=True)
@@ -549,9 +621,15 @@ def cmd_add(args):
 
 
 def _add(args):
-    v = open_vault(args)
-    if args.name in v.entries and not args.force:
-        raise VaultError(f"'{args.name}' exists. Use --force to overwrite.")
+    v = None
+    if args.store:
+        args.store.check_name(args.name)
+        if args.store.exists(args.name) and not args.force:
+            raise VaultError(f"'{args.name}' exists. Use --force to overwrite.")
+    else:
+        v = open_vault(args)
+        if args.name in v.entries and not args.force:
+            raise VaultError(f"'{args.name}' exists. Use --force to overwrite.")
     if args.generate:
         pw = generate_password(args.length, not args.no_symbols)
     else:
@@ -560,7 +638,12 @@ def _add(args):
             raise VaultError("Empty password.")
         if getpass.getpass("Repeat entry password: ") != pw:
             raise VaultError("Passwords do not match. Nothing was saved.")
-    v.put(args.name, username=args.user or "", password=pw, url=args.url or "", notes=args.notes or "")
+    if args.store:
+        args.store.write(args.name, {"username": args.user or "", "password": pw, "url": args.url or "",
+                                     "notes": args.notes or "",
+                                     "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")})
+    else:
+        v.put(args.name, username=args.user or "", password=pw, url=args.url or "", notes=args.notes or "")
     print(f"Saved '{args.name}'.")
     if args.generate:
         print(f"Generated a {args.length}-character password. Retrieve it with: rexpass get {args.name}")
@@ -601,17 +684,22 @@ def cmd_list(args):
 def cmd_show(args):
     _, e = load_entry(args, args.name)
     for k in ("username", "url", "notes", "updated"):
-        print(f"{k:>9}: {e[k]}")
+        print(f"{k:>9}: {e.get(k, '')}")
     print(f"{'password':>9}: ********  (use `get --show` or `get` to copy)")
 
 
 def cmd_rm(args):
-    v = open_vault(args)
+    v = None if args.store else open_vault(args)
+    if args.store and not args.store.exists(args.name):
+        raise VaultError(f"No entry named '{args.name}'.")
     if not args.yes:
         if input(f"Delete '{args.name}'? [y/N] ").strip().lower() != "y":
             print("Aborted.")
             return
-    v.remove(args.name)
+    if args.store:
+        args.store.delete(args.name)
+    else:
+        v.remove(args.name)
     print(f"Deleted '{args.name}'.")
 
 
@@ -629,6 +717,8 @@ def cmd_type(args):
 
 
 def cmd_passwd(args):
+    if args.store:
+        _external_only(args, "`passwd`")
     v = open_vault(args)
     new = ask_master(confirm=True)
     v.password = new
@@ -696,9 +786,22 @@ def _prompt_vault(args) -> Vault:
     raise AssertionError("unreachable")
 
 
+def _unlock_store(args):
+    """Unlock an external store (gpg-agent for pass); with --hold a wrong passphrase may be retried."""
+    tries = 3 if args.hold else 1
+    for attempt in range(tries):
+        try:
+            print(args.store.unlock(lambda prompt: getpass.getpass(prompt)))
+            return
+        except VaultError as e:
+            if "passphrase" not in str(e) or attempt == tries - 1:
+                raise
+            print(f"rexpass: {e} Try again.", file=sys.stderr)
+
+
 def cmd_unlock(args):
     try:
-        _unlock(args)
+        _unlock_store(args) if args.store else _unlock(args)
     except (VaultError, EOFError) as e:
         if not args.hold:
             raise
@@ -743,6 +846,9 @@ def _unlock(args):
 
 
 def cmd_lock(args):
+    if args.store:
+        print(args.store.lock())
+        return
     try:
         agent_request("lock")
     except AgentUnavailable:
@@ -752,6 +858,13 @@ def cmd_lock(args):
 
 
 def cmd_status(args):
+    if args.store:
+        ok, text = args.store.status()
+        print(text)
+        print(f"backend: {args.backend_name}")
+        if not ok:
+            raise SystemExit(1)
+        return
     try:
         r = agent_request("ping")
     except AgentUnavailable:
@@ -766,6 +879,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="rexpass", description="Encrypted password manager for Rex.")
     p.add_argument("--vault", type=Path, default=default_vault_path(), help="vault file (env: REXPASS_VAULT)")
     p.add_argument("--version", action="version", version=f"rexpass {__version__}")
+    p.add_argument("--backend", choices=BACKEND_NAMES,
+                   help="where passwords are kept (env: REXPASS_BACKEND, or `backend = \"…\"` in "
+                        "~/.config/rexpass/config.toml; default: file)")
     p.add_argument("--agent-only", action="store_true",
                    help="never prompt: use the unlocked agent or fail with exit code 3 (for scripts)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -837,12 +953,18 @@ def build_parser() -> argparse.ArgumentParser:
     x.set_defaults(fn=cmd_lua)
 
     sub.add_parser("passwd", help="change the master password").set_defaults(fn=cmd_passwd)
+
+    b = sub.add_parser("backend", help="show or choose where passwords are kept (file, pass, keychain)")
+    b.add_argument("choice", nargs="?", help="set it in the config file")
+    b.set_defaults(fn=cmd_backend)
     return p
 
 
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        args.backend_name, _ = backend_name(args.backend)
+        args.store = make_store(args.backend_name, interactive=not args.agent_only)
         args.fn(args)
     except Locked as e:
         print(f"rexpass: {e}", file=sys.stderr)
