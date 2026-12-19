@@ -513,6 +513,31 @@ class LuaTests(unittest.TestCase):
         cmd = self.splits[0]["layout"]["block"]["options"]["command"]
         self.assertEqual(cmd, [str(home / ".local" / "bin" / "rexpass"), "unlock", "--hold"])
 
+    def test_setup_without_options_changes_nothing(self):
+        M = self.lua.execute(rexpass.lua_file().read_text())
+        before = (M.bin, M.creator, M.flavor, M.split.direction, M.split.ratio)
+        same = self.lua.eval("function(a, b) return a == b end")
+        self.assertTrue(same(M.setup(), M))  # works with no argument, returns the module
+        M.setup(self.lua.table_from({}))
+        self.assertEqual((M.bin, M.creator, M.flavor, M.split.direction, M.split.ratio), before)
+
+    def test_setup_applies_options(self):
+        odd = Path(self.tmp.name) / "odd" / "rexpass"
+        self.M.setup(self.lua.table_from({
+            "bin": str(odd), "flavor": "x.shell", "creator": "x", "methods": self.lua.table_from(["input"]),
+            "split": self.lua.table_from({"ratio": 0.3})}))
+        self.assertEqual((self.M.flavor, self.M.creator, self.M.split.ratio, self.M.split.direction),
+                         ("x.shell", "x", 0.3, "vertical"))  # split is merged, not replaced
+        self.run_action("rexpass_unlock")
+        self.assertEqual(self.splits[0]["layout"]["block"]["flavor"], "x.shell")
+        self.assertEqual(self.splits[0]["layout"]["block"]["options"]["command"][0], str(odd))
+        self.assertEqual(self.splits[0]["ratio"], 0.3)
+
+    def test_loading_binds_no_keys(self):
+        """Plugin rule: never bind a key unless the user asks. (Loading must not even try.)"""
+        self.lua.execute('rex.bind = function() error("rexpass must not bind keys") end')
+        self.lua.execute(rexpass.lua_file().read_text())
+
     def test_module_exposes_settings(self):
         M = self.lua.execute(rexpass.lua_file().read_text())
         self.assertEqual(M.bin, os.environ["REXPASS_BIN"])

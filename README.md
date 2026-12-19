@@ -59,6 +59,34 @@ require("rexpass").bin = "/Users/du/.local/bin/rexpass"
 (eller miljövariabeln `REXPASS_BIN` i Rex-serverns miljö). Sökvägen till `rex` behövs inte: Lua-filen
 använder Rex Lua-API:t.
 
+## Som Rex-plugin (rexpkg / manuell klon)
+
+Repot har en `init.lua` i roten, så det kan användas som en vanlig Rex-plugin. Själva lösenordshanteraren är
+fortfarande kommandot `rexpass` (se [Installation](#installation)), plugin-filen är bara Rex-sidan. Installera
+alltså `rexpass` först (`pipx install …`), sedan pluginen:
+
+```bash
+git clone https://github.com/md2perpe/rexpass.git ~/.config/rex/plugins/rexpass
+```
+
+```lua
+-- ~/.config/rex/init.lua
+require("plugins.rexpass")                       -- fungerar utan argument
+-- eller med inställningar (alla valfria, standardvärden inom parentes):
+require("plugins.rexpass").setup{
+  bin     = "/full/sökväg/till/rexpass",         -- (söker själv, se Installation)
+  creator = "com.superlogical.terminal",         -- vem som tar emot tangenttryck
+  flavor  = "com.superlogical.terminal.shell",   -- slags block för upplåsnings-/add-panen
+  methods = { "write", "input" },                -- metoder som provas i ordning
+  split   = { direction = "vertical", side = "after", ratio = 0.75 },
+}
+```
+
+Pluginen binder aldrig några tangenter själv; actions (`rexpass_type`, `rexpass_type_enter`, `rexpass_login`,
+`rexpass_unlock`, `rexpass_add`, `rexpass_lock`) finns i paletten, och du binder dem själv med `rex.bind`.
+Den kör bara kommandot `rexpass` (via `rex.exec` och i en ny pane) och läser inga filer på egen hand.
+`init.lua` i roten är en kopia av `src/rexpass/data/rexpass.lua`; ett test ser till att de är identiska.
+
 ## Backends: var lösenorden ligger
 
 Som standard sparar rexpass allt i sin egen krypterade valvfil. Du kan i stället använda ett befintligt lager:

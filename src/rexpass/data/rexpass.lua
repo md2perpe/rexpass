@@ -46,6 +46,27 @@ M.flavor = "com.superlogical.terminal.shell"
 -- it below ("horizontal" would put it beside), and `ratio` is the share kept by the old pane.
 M.split = { direction = "vertical", side = "after", ratio = 0.75 }
 
+-- Options in one call, for plugin managers that load this file with
+--   require("plugins.rexpass").setup{ bin = "...", split = { ratio = 0.6 } }
+-- Every option is optional; calling it with nothing changes nothing. The actions themselves are
+-- registered when the file is loaded, and no key is bound: do that in your own init.lua.
+--   bin      path of the `rexpass` command          (default: found automatically, see above)
+--   creator  block creator used for typing           (default "com.superlogical.terminal")
+--   flavor   block flavor of the unlock/add pane     (default "com.superlogical.terminal.shell")
+--   methods  typing methods to try, in order         (default { "write", "input" })
+--   split    { direction, side, ratio } of the pane  (default vertical / after / 0.75)
+function M.setup(opts)
+  opts = opts or {}
+  for _, k in ipairs({ "bin", "creator", "flavor", "methods" }) do
+    if opts[k] ~= nil then M[k] = opts[k] end
+  end
+  if type(opts.split) == "table" then
+    M.split = M.split or {}
+    for k, v in pairs(opts.split) do M.split[k] = v end
+  end
+  return M
+end
+
 local function file_exists(path)
   if not (io and io.open) then return false end
   local f = io.open(path, "r")
